@@ -1,17 +1,24 @@
 <div align="center">
-
-# rnmap
-
-### Nmap, переписанный на Rust
-
-Знакомый CLI. Знакомый вывод. Современная реализация.
-
-![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)
-![Platform](https://img.shields.io/badge/platform-linux-blue?logo=linux)
-![License](https://img.shields.io/badge/license-MIT-green)
-
-[Установка](INSTALL.md) · [Совместимость с nmap](FEATURES.md) · [Примеры](#примеры)
-
+  <img src="assets/banner.svg" alt="rnmap — Nmap, переписанный на Rust" width="100%">
+  <br><br>
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=2800&pause=900&color=67E8F9&center=true&vCenter=true&width=760&lines=TCP+SYN+%7C+Connect+%7C+FIN+%7C+NULL+%7C+Xmas+%7C+ACK;UDP+%7C+Service+Detection+%7C+TLS+%7C+HTTP+Fingerprints;Fast+network+scanner+written+in+Rust" alt="Typing animation">
+  <br>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust"></a>
+  <a href="https://www.kernel.org/"><img src="https://img.shields.io/badge/Platform-Linux-0EA5E9?style=for-the-badge&logo=linux&logoColor=white" alt="Linux"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge&logo=opensourceinitiative&logoColor=white" alt="MIT"></a>
+  <img src="https://komarev.com/ghpvc/?username=KrigsWork&label=PROFILE+VIEWS&style=for-the-badge&color=7C3AED" alt="Profile views">
+  <br><br>
+  <a href="https://t.me/ddos_tcp"><img src="https://img.shields.io/badge/Telegram-@ddos__tcp-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram @ddos_tcp"></a>
+  <a href="https://t.me/leaknova"><img src="https://img.shields.io/badge/Channel-LeakNova-8B5CF6?style=for-the-badge&logo=telegram&logoColor=white" alt="LeakNova"></a>
+  <a href="https://t.me/ROOT_KRIGS"><img src="https://img.shields.io/badge/Channel-ROOT__KRIGS-0EA5E9?style=for-the-badge&logo=telegram&logoColor=white" alt="ROOT_KRIGS"></a>
+  <a href="https://github.com/KrigsWork"><img src="https://img.shields.io/badge/GitHub-KrigsWork-181717?style=for-the-badge&logo=github&logoColor=white" alt="GitHub KrigsWork"></a>
+  <br><br>
+  <a href="#-возможности">Возможности</a> ·
+  <a href="#-демо">Демо</a> ·
+  <a href="#-установка">Установка</a> ·
+  <a href="#-примеры">Примеры</a> ·
+  <a href="#-совместимость-с-nmap">Совместимость</a> ·
+  <a href="#-автор">Автор</a>
 </div>
 
 ---
@@ -20,28 +27,35 @@
 
 Один бинарник для Linux. Знакомые флаги. Привычный normal/XML/grepable вывод, который можно парсить теми же инструментами, что и результаты nmap.
 
-> **Сканируйте только те сети и хосты, на которые у вас есть явное разрешение.**
+> [!WARNING]
+> Сканируйте только те сети и хосты, на которые у вас есть явное разрешение.
 > Несанкционированное сканирование может нарушать закон и правила провайдера.
 
-## Почему Rust
+## ⚡ Почему rnmap
 
-- **Скорость** — асинхронный I/O на `tokio`, конкурентные connect-пробы, собственный rate limiter и минимальные аллокации в горячем пути.
-- **Безопасность** — никакого ручного `malloc`, неопределённого поведения и C++-наследия; raw-сокеты изолированы в небольшом модуле.
-- **Один бинарник** — без интерпретатора, внешних скриптов и зависимостей времени выполнения.
-- **Совместимость** — флаги, названия сервисов, состояния портов и структура XML повторяют nmap там, где это имеет смысл.
+| | |
+|---|---|
+| **Скорость** | Асинхронный I/O на `tokio`, конкурентные connect-пробы, собственный rate limiter и минимальные аллокации в горячем пути. |
+| **Безопасность** | Никакого ручного `malloc` и C++-наследия; raw-сокеты изолированы в небольшом модуле. |
+| **Один бинарник** | Без интерпретатора, внешних скриптов и зависимостей времени выполнения. |
+| **Совместимость** | Флаги, названия сервисов, состояния портов и структура XML повторяют nmap там, где это имеет смысл. |
 
-## Возможности
+## 🛠 Возможности
 
 ### Сканирование портов
 
-- **TCP SYN (`-sS`)** — raw-пакеты (`AF_INET/SOCK_RAW` + `IP_HDRINCL`), приём ответов через `AF_PACKET`, ретрансмиссии и rate limiting. Требует root или `CAP_NET_RAW`.
-- **TCP connect (`-sT`)** — асинхронный `tokio`-скан без привилегий; режим по умолчанию для обычного пользователя.
-- **TCP FIN / NULL / Xmas (`-sF`, `-sN`, `-sX`)** — скрытые техники с собственными наборами TCP-флагов; различают `closed` и `open|filtered`.
-- **TCP ACK (`-sA`)** — картирование правил файрвола: `unfiltered` / `filtered`.
-- **UDP (`-sU`)** — пустые и протокольные пробы (DNS, NTP, SNMP, SSDP и др.), состояния `open`, `closed`, `open|filtered`.
-- **Обнаружение хостов (`-sn`)** — TCP-connect пробы по популярным портам, ICMP echo (`-PE`) и fallback на ICMP при наличии привилегий.
+| Техника | Флаг | Описание |
+|---------|------|----------|
+| TCP SYN | `-sS` | Raw-пакеты (`AF_INET/SOCK_RAW` + `IP_HDRINCL`), приём ответов через `AF_PACKET`, ретрансмиссии, rate limiting. Нужен root или `CAP_NET_RAW`. |
+| TCP connect | `-sT` | Асинхронный `tokio`-скан без привилегий. Режим по умолчанию для обычного пользователя. |
+| TCP FIN | `-sF` | Скрытый скан с флагом FIN: `closed` при RST, иначе `open\|filtered`. |
+| TCP NULL | `-sN` | Скан с пустым набором флагов. |
+| TCP Xmas | `-sX` | Скан с флагами FIN+PSH+URG. |
+| TCP ACK | `-sA` | Картирование правил файрвола: `unfiltered` / `filtered`. |
+| UDP | `-sU` | Пустые и протокольные пробы (DNS, NTP, SNMP, SSDP и др.), состояния `open`, `closed`, `open\|filtered`. |
+| Host discovery | `-sn` | TCP-connect пробы по популярным портам, ICMP echo (`-PE`) и fallback на ICMP при наличии привилегий. |
 
-### Определение сервисов
+### Определение сервисов и `-sC`
 
 - HTTP-пробы `GET /`, `OPTIONS /` и запрос несуществующего пути.
 - Разбор статуса, заголовков `Server` / `X-Powered-By`, `Content-Type`, `Location` и тела ответа.
@@ -49,43 +63,30 @@
 - SSH, FTP, SMTP, MySQL, Redis, Memcached, PostgreSQL и generic-баннеры.
 - Реальное TLS-рукопожатие: `ssl-cert` с Subject/CN, SAN и сроком действия, negotiated ALPN (`tls-alpn`), HTTPS-запрос внутри TLS.
 - Определение HTTP и TLS на нестандартных портах.
+- Встроенные безопасные проверки `-sC`: `http-title`, `ssl-cert`, HTTP/TLS-фингерпринты и ALPN. `-A` включает `-sV` и эти проверки.
 - Имена сервисов и top-ports из `/usr/share/nmap/nmap-services` (если установлен nmap), со встроенным fallback.
 
-### Встроенные проверки `-sC`
-
-Без NSE/Lua, но с безопасным подмножеством default-скриптов:
-
-- `http-title` — заголовок страницы или `Site doesn't have a title (...)`.
-- `ssl-cert` — subject, SAN, срок действия сертификата.
-- HTTP/TLS-фингерпринты и ALPN.
-
-`-A` включает `-sV` и эти проверки. Полный движок NSE пока не реализован — см. [матрицу совместимости](FEATURES.md).
-
-### Цели и порты
+### Цели, порты и вывод
 
 - IPv4-адреса, CIDR, диапазоны (`192.168.1.1-10`, `192.168.1.1-192.168.1.50`), сокращения (`192.168.1.1,3,5`), hostnames.
 - Для hostname сканируется первый IPv4-адрес, остальные выводятся как `Other addresses ... (not scanned)` — поведение nmap по умолчанию.
-- Списки портов, диапазоны, `-p-`, `-F`, `--top-ports N`, `T:`/`U:`-префиксы, `--exclude-ports`.
-- Исключение целей через `--exclude`.
+- Порты: списки, диапазоны, `-p-`, `-F`, `--top-ports N`, `T:`/`U:`-префиксы, `--exclude-ports`, `--exclude`.
+- Вывод: normal, XML (`<nmaprun>`) и grepable (`-oN`, `-oX`, `-oG`, `-oA`), `--open`, `--reason`, `-v`, `-vv`, `--randomize-hosts`, `-n`.
+- Тайминги: `-T0`..`-T5`, `--min-rate`, `--max-rate`, `--scan-delay`, `--connect-timeout`, `--host-timeout`, `--max-retries`, `--max-concurrency`.
+- Сеть: `-e` / `--iface`, `-g` / `--source-port`, `--privileged`, `--unprivileged`.
 
-### Вывод
+## 🎬 Демо
 
-- Normal, XML (`<nmaprun>`) и grepable (`-oN`, `-oX`, `-oG`, `-oA`).
-- `--open`, `--reason`, `-v`, `-vv`, `--randomize-hosts`, `-n`.
-- Заголовки `Nmap scan report for host (ip)`, блоки `fingerprint-strings`, `ssl-cert`, `http-title`.
-- XML с `scaninfo`, `host`, `status`, `address`, `hostnames`, `ports`, `service`, `script` и `runstats`.
+<div align="center">
+  <img src="assets/terminal.svg" alt="Анимация: rnmap -sV -sC -Pn -T4" width="92%">
+</div>
 
-### Тайминги
-
-- `-T0`..`-T5`, `--min-rate`, `--max-rate`, `--scan-delay`, `--connect-timeout`, `--host-timeout`, `--max-retries`, `--max-concurrency`.
-- `-e` / `--iface`, `-g` / `--source-port`, `--privileged`, `--unprivileged`.
-
-## Установка
+## 📦 Установка
 
 Нужны Linux, Rust 1.85+ и C-тулчейн для сборки TLS-стека.
 
 ```bash
-git clone https://github.com/<ваш-логин>/rnmap.git
+git clone https://github.com/KrigsWork/rnmap.git
 cd rnmap
 ./scripts/install.sh
 rnmap --version
@@ -95,14 +96,17 @@ rnmap --version
 
 Подробная инструкция для Arch Linux, Ubuntu/Debian и Fedora, права для raw-сканов и решение проблем — в **[INSTALL.md](INSTALL.md)**.
 
-### Вручную
+<details>
+<summary><b>Ручная сборка и права для raw-сканов</b></summary>
+
+<br>
 
 ```bash
 cargo build --release --locked
 install -Dm755 target/release/rnmap "$HOME/.local/bin/rnmap"
 ```
 
-### Права для `-sS` / `-sF` / `-sN` / `-sX` / `-sA`
+Для `-sS`, `-sF`, `-sN`, `-sX`, `-sA` нужен root или `CAP_NET_RAW`:
 
 ```bash
 sudo rnmap -sS -Pn -p- 10.0.0.5
@@ -111,7 +115,7 @@ sudo rnmap -sS -Pn -p- 10.0.0.5
 sudo setcap cap_net_raw+ep "$HOME/.local/bin/rnmap"
 ```
 
-Без root по умолчанию используется `-sT`. В user+network namespace raw-сканы работают без root:
+В user+network namespace raw-сканы работают без root:
 
 ```bash
 unshare -Urn bash -c '
@@ -120,7 +124,9 @@ unshare -Urn bash -c '
 '
 ```
 
-## Примеры
+</details>
+
+## 🚀 Примеры
 
 ```bash
 # Connect-скан top-100 портов подсети без root
@@ -129,8 +135,9 @@ rnmap -sT -F 192.168.1.0/24
 # SYN-скан всех TCP-портов
 sudo rnmap -sS -Pn -p- --min-rate 5000 10.0.0.5
 
-# FIN/NULL/Xmas и ACK-сканы
+# FIN / NULL / Xmas и ACK-сканы
 sudo rnmap -sF -Pn -p 22,80,443 10.0.0.5
+sudo rnmap -sN -Pn -p 22,80,443 10.0.0.5
 sudo rnmap -sX -Pn -p 22,80,443 10.0.0.5
 sudo rnmap -sA -Pn -p 22,80,443 10.0.0.5
 
@@ -153,41 +160,16 @@ rnmap -sT -Pn -p 1-1024 --exclude-ports 1-100 192.168.1.1-20 --exclude 192.168.1
 
 Справка: `rnmap --help`.
 
-## Пример вывода
-
-```text
-Starting rnmap 0.1.0 at 2026-12-16 19:28:42 +03:00
-
-Nmap scan report for example.com (93.184.216.34)
-Host is up (0.012s latency).
-Other addresses for example.com (not scanned): 93.184.216.35
-
-PORT     STATE SERVICE VERSION
-22/tcp   open  ssh     OpenSSH 9.6p1 (Ubuntu-3ubuntu13.5)
-80/tcp   open  http    nginx 1.24.0
-443/tcp  open  ssl/https
-| ssl-cert: Subject: commonName=example.com
-| Subject Alternative Name: DNS:example.com, DNS:www.example.com
-| Not valid before: 2026-01-28T00:00:00
-|_Not valid after:  2027-02-26T23:59:59
-| tls-alpn:
-|_  http/1.1
-|_http-title: Example Domain
-
-Service detection performed.
-
-rnmap done: 1 IP address (1 host up) scanned in 1.24 seconds
-```
-
-## Насколько это близко к nmap
+## 📊 Совместимость с nmap
 
 rnmap повторяет CLI и формат вывода nmap для реализованных функций: те же имена флагов, состояния портов, структура XML и стиль normal-вывода. Это не форк и не копия исходников nmap — код написан с нуля на Rust.
 
-При этом это **не побайтовая копия nmap**. Nmap развивается с 1997 года и содержит движок NSE на Lua, тысячи сигнатур `nmap-service-probes`, базу определения ОС, IPv6 и десятки техник обхода защиты. Полная матрица — в **[FEATURES.md](FEATURES.md)**.
+> [!NOTE]
+> Это **не побайтовая копия nmap**. Nmap развивается с 1997 года и содержит движок NSE на Lua, тысячи сигнатур `nmap-service-probes`, базу определения ОС, IPv6 и десятки техник обхода защиты.
 
 | Область | Статус |
 |---------|--------|
-| TCP SYN/connect/FIN/NULL/Xmas/ACK | ✅ |
+| TCP SYN / connect / FIN / NULL / Xmas / ACK | ✅ |
 | UDP, host discovery | ✅ |
 | Определение сервисов, TLS, HTTP-фингерпринты | ✅ |
 | `-sC` (встроенные безопасные проверки) | 🟡 без NSE/Lua |
@@ -195,45 +177,31 @@ rnmap повторяет CLI и формат вывода nmap для реали
 | NSE-скрипты, OS detection (`-O`), IPv6 (`-6`) | ❌ пока нет |
 | Idle/Maimon/Window-сканы, decoys, fragmentation, spoofing | ❌ пока нет |
 
-Если нужен полный функционал nmap прямо сейчас — используйте оригинальный nmap. rnmap развивается как самостоятельный инструмент с совместимым интерфейсом.
+Полная матрица и дорожная карта — в **[FEATURES.md](FEATURES.md)**.
 
-## Тесты
+## 🧪 Тесты и бенчмарки
 
 ```bash
 cargo test
 cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked
 ```
 
 Юнит-тесты покрывают сборку и разбор пакетов, контрольные суммы, парсинг портов, целей и raw-техник.
 
-Проверка connect-скана и сервисов на localhost:
+<details>
+<summary><b>Проверка на localhost и бенчмарк</b></summary>
+
+<br>
 
 ```bash
+# HTTP-сервис на localhost
 python3 -m http.server 8080 --bind 127.0.0.1 &
 rnmap -sT -Pn -sV -p 8080 127.0.0.1
-```
 
-Проверка SYN-скана без root:
-
-```bash
-unshare -Urn bash -c '
-  ip link set lo up
-  python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &
-  pid=$!
-  sleep 0.4
-  ./target/release/rnmap -sS -Pn -p 22,80,8080 127.0.0.1
-  kill $pid
-'
-```
-
-## Бенчмарк
-
-```bash
-cargo build --release
+# Сравнение с nmap (если установлен)
 ./scripts/benchmark.sh 127.0.0.1 -
 ```
-
-Скрипт сравнивает `rnmap -sT -Pn -p-` с `nmap -sT -Pn -p-` (если nmap установлен), выводит время и сверяет множество открытых портов.
 
 Замеры на localhost (release-сборка, 65535 TCP-портов, 2026-12-16):
 
@@ -245,9 +213,14 @@ cargo build --release
 | `rnmap -sS -Pn -p- --min-rate 100000` | ~1.3 с |
 | `nmap -sS -Pn -p-` | ~2.0 с |
 
-Замеры SYN-скана выполнены в изолированном network namespace с локальным HTTP-сервером на порту 8080; все запуски нашли только `8080/tcp open`. Наборы открытых портов connect-скана на localhost у `rnmap` и `nmap` также совпали. Время SYN-скана на реальной сети зависит от RTT, потерь и настроек rate limiter.
+</details>
 
-## Архитектура
+## 🏗 Архитектура
+
+<details>
+<summary><b>Структура проекта</b></summary>
+
+<br>
 
 ```text
 src/
@@ -269,9 +242,14 @@ src/
 scripts/
   benchmark.sh     сравнение с nmap
   install.sh       сборка и установка бинарника
+assets/
+  banner.svg       анимированная шапка
+  terminal.svg     анимированное демо сканирования
 ```
 
-## Дорожная карта
+</details>
+
+### Дорожная карта
 
 1. Парсер `nmap-service-probes` — оригинальные пробы и сигнатуры nmap.
 2. Расширение встроенных проверок: `http-headers`, `http-methods`, `banner`, `ssl-enum-ciphers`.
@@ -280,7 +258,40 @@ scripts/
 5. Определение ОС по TCP/IP-отпечаткам.
 6. Встраиваемый Lua-движок для NSE.
 
-## Лицензия
+## 👤 Автор
+
+<div align="center">
+  <a href="https://github.com/KrigsWork">
+    <img src="https://github.com/KrigsWork.png" width="120" alt="KRIGS">
+  </a>
+  <h3>KRIGS</h3>
+  <p><b>Arch Linux · pentest · cybersecurity · coding</b></p>
+  <p>
+    <a href="https://t.me/ddos_tcp"><img src="https://img.shields.io/badge/Telegram-@ddos__tcp-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="@ddos_tcp"></a>
+    <a href="https://github.com/KrigsWork"><img src="https://img.shields.io/badge/GitHub-KrigsWork-181717?style=for-the-badge&logo=github&logoColor=white" alt="KrigsWork"></a>
+  </p>
+</div>
+
+### 📡 Telegram
+
+| Ссылка | Что это |
+|--------|---------|
+| [@ddos_tcp](https://t.me/ddos_tcp) | Личный аккаунт — **KRIGS \|** |
+| [@leaknova](https://t.me/leaknova) | Канал **LeakNova · Переходник** |
+| [@ROOT_KRIGS](https://t.me/ROOT_KRIGS) | Канал **Берлога KRIGS 🏴‍☠️** |
+
+📢 Реклама и связь: [@Krigs_workV2](https://t.me/Krigs_workV2)
+
+### 📈 GitHub
+
+<div align="center">
+  <img src="https://github-readme-stats.vercel.app/api?username=KrigsWork&show_icons=true&theme=tokyonight&hide_border=true&bg_color=0D1117&title_color=22D3EE&icon_color=60A5FA&text_color=C9D1D9&count_private=true" height="165" alt="GitHub stats">
+  <img src="https://github-readme-stats.vercel.app/api/top-langs/?username=KrigsWork&layout=compact&theme=tokyonight&hide_border=true&bg_color=0D1117&title_color=22D3EE&text_color=C9D1D9" height="165" alt="Top languages">
+  <br>
+  <img src="https://streak-stats.demolab.com?user=KrigsWork&theme=tokyonight&hide_border=true&background=0D1117&ring=22D3EE&fire=60A5FA&currStreakLabel=67E8F9" alt="GitHub streak">
+</div>
+
+## 📄 Лицензия
 
 MIT — см. [LICENSE](LICENSE).
 
@@ -289,7 +300,5 @@ rnmap — независимый проект. Он не является Nmap, 
 ---
 
 <div align="center">
-
-Сделано на Rust. Вдохновлено nmap.
-
+  <sub>Сделано на Rust. Вдохновлено nmap.</sub>
 </div>
