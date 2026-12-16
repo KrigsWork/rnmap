@@ -246,7 +246,7 @@ impl Config {
             scan_type,
             skip_discovery: cli.no_discovery,
             open_only: cli.open,
-            show_reason: cli.reason,
+            show_reason: cli.reason || cli.verbose >= 2,
             verbosity: cli.verbose,
             min_rate,
             max_rate,

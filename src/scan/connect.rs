@@ -30,14 +30,14 @@ async fn scan_port(ip: Ipv4Addr, port: u16, config: &Config) -> (Ipv4Addr, PortR
         }
         Ok(Err(err)) => match err.kind() {
             ErrorKind::ConnectionRefused => (PortState::Closed, "conn-refused"),
-            ErrorKind::TimedOut => (PortState::Filtered, "timeout"),
+            ErrorKind::TimedOut => (PortState::Filtered, "no-response"),
             ErrorKind::PermissionDenied => (PortState::Filtered, "filtered"),
             ErrorKind::HostUnreachable => (PortState::Filtered, "host-unreachable"),
             ErrorKind::NetworkUnreachable => (PortState::Filtered, "net-unreachable"),
             ErrorKind::AddrNotAvailable => (PortState::Filtered, "filtered"),
             _ => (PortState::Filtered, "filtered"),
         },
-        Err(_) => (PortState::Filtered, "timeout"),
+        Err(_) => (PortState::Filtered, "no-response"),
     };
 
     if !config.scan_delay.is_zero() {

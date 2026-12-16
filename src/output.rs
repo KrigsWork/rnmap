@@ -1,36 +1,143 @@
 use crate::config::Config;
-use crate::model::{HostStatus, PortResult, PortState, ScanReport, ServiceInfo};
+use crate::model::{HostStatus, PortResult, PortState, Protocol, ScanReport, ServiceInfo};
 use crate::util;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn visible_ports<'a>(config: &Config, ports: &'a [PortResult]) -> Vec<&'a PortResult> {
-    ports
-        .iter()
-        .filter(|port| {
-            if config.open_only {
-                matches!(port.state, PortState::Open | PortState::OpenFiltered)
-            } else if config.verbosity >= 2 {
-                true
-            } else {
-                !matches!(port.state, PortState::Closed)
-            }
-        })
-        .collect()
+#[derive(Debug, Clone)]
+struct IgnoredState {
+    state: PortState,
+    count: usize,
+    reasons: Vec<(String, usize)>,
 }
 
-fn closed_count(config: &Config, ports: &[PortResult]) -> usize {
-    if config.verbosity >= 2 {
-        return 0;
+struct PortDisplay<'a> {
+    visible: Vec<&'a PortResult>,
+    ignored: Vec<IgnoredState>,
+    ignored_count: usize,
+}
+
+/// State ordering used by nmap when sorting summaries of ignored states.
+fn state_rank(state: PortState) -> u8 {
+    match state {
+        PortState::Closed => 1,
+        PortState::Open => 2,
+        PortState::Filtered => 3,
+        PortState::Unfiltered => 6,
+        PortState::OpenFiltered => 7,
     }
-    ports
+}
+
+/// Mirrors `PortList::isIgnoredState` from nmap: non-open states with more
+/// than 25 ports (multiplied by verbosity+1) are consolidated into the
+/// "Not shown:" summary. With `--open`, closed and filtered states are always
+/// consolidated.
+fn is_ignored_state(state: PortState, count: usize, open_only: bool, verbosity: u8) -> bool {
+    if count == 0 || state == PortState::Open {
+        return false;
+    }
+    if state == PortState::OpenFiltered && verbosity > 2 {
+        return false;
+    }
+    if open_only && matches!(state, PortState::Closed | PortState::Filtered) {
+        return true;
+    }
+    let max_per_state = 25usize * (usize::from(verbosity) + 1);
+    count > max_per_state
+}
+
+fn analyze_ports(ports: &[PortResult], open_only: bool, verbosity: u8) -> PortDisplay<'_> {
+    const STATES: [PortState; 5] = [
+        PortState::Closed,
+        PortState::Open,
+        PortState::Filtered,
+        PortState::Unfiltered,
+        PortState::OpenFiltered,
+    ];
+
+    let state_index = |state: PortState| -> usize {
+        match state {
+            PortState::Closed => 0,
+            PortState::Open => 1,
+            PortState::Filtered => 2,
+            PortState::Unfiltered => 3,
+            PortState::OpenFiltered => 4,
+        }
+    };
+
+    let mut counts = [0usize; STATES.len()];
+    let mut reason_maps: [BTreeMap<String, usize>; STATES.len()] =
+        std::array::from_fn(|_| BTreeMap::new());
+    for port in ports {
+        let idx = state_index(port.state);
+        counts[idx] += 1;
+        *reason_maps[idx].entry(port.reason.clone()).or_insert(0) += 1;
+    }
+
+    let mut ignored: Vec<IgnoredState> = Vec::new();
+    let mut ignored_count = 0usize;
+    for (idx, state) in STATES.iter().enumerate() {
+        let count = counts[idx];
+        if !is_ignored_state(*state, count, open_only, verbosity) {
+            continue;
+        }
+        ignored_count += count;
+        let mut reasons: Vec<(String, usize)> = reason_maps[idx]
+            .iter()
+            .map(|(reason, reason_count)| (reason.clone(), *reason_count))
+            .collect();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ignored.push(IgnoredState {
+            state: *state,
+            count,
+            reasons,
+        });
+    }
+    ignored.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
+    });
+
+    let visible = ports
         .iter()
-        .filter(|p| p.state == PortState::Closed)
-        .count()
+        .filter(|port| !ignored.iter().any(|entry| entry.state == port.state))
+        .collect();
+
+    PortDisplay {
+        visible,
+        ignored,
+        ignored_count,
+    }
+}
+
+fn has_open_candidate(ports: &[PortResult]) -> bool {
+    ports.iter().any(|port| {
+        matches!(
+            port.state,
+            PortState::Open | PortState::OpenFiltered | PortState::Unfiltered
+        )
+    })
+}
+
+fn format_ignored_summary(ignored: &[IgnoredState], protocol: Protocol) -> String {
+    let mut parts = Vec::new();
+    for entry in ignored {
+        let plural = if entry.count == 1 { "" } else { "s" };
+        for (reason, count) in &entry.reasons {
+            parts.push(format!(
+                "{count} {} {} port{plural} ({reason})",
+                entry.state.as_str(),
+                protocol.as_str()
+            ));
+        }
+    }
+    parts.join(", ")
 }
 
 fn version_string(service: &ServiceInfo) -> String {
@@ -128,8 +235,17 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
         util::format_time(report.started)
     );
 
+    let mut printed_host = false;
     for host in &report.hosts {
-        let _ = writeln!(out);
+        // Like nmap, --open suppresses hosts with no open (or possibly open) ports.
+        if config.open_only && !has_open_candidate(&host.ports) {
+            continue;
+        }
+
+        if printed_host {
+            let _ = writeln!(out);
+        }
+        printed_host = true;
         let _ = writeln!(out, "Nmap scan report for {}", host_label(host));
 
         if host.status == HostStatus::Down {
@@ -172,26 +288,33 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
             continue;
         }
 
-        let visible = visible_ports(config, &host.ports);
-        let closed = closed_count(config, &host.ports);
+        let display = analyze_ports(&host.ports, config.open_only, config.verbosity);
 
-        if visible.is_empty() {
-            let _ = writeln!(
-                out,
-                "All {} scanned ports on {} are in ignored states.",
-                host.ports.len(),
-                host.ip
-            );
-            if closed > 0 {
+        if display.ignored_count > 0 {
+            if display.ignored_count == host.ports.len() {
                 let _ = writeln!(
                     out,
-                    "Not shown: {closed} closed {} ports ({})",
-                    report.protocol.as_str(),
-                    closed_reason(report.protocol)
+                    "All {} scanned ports on {} are in ignored states.",
+                    host.ports.len(),
+                    host_label(host)
                 );
             }
+            let _ = writeln!(
+                out,
+                "Not shown: {}",
+                format_ignored_summary(&display.ignored, report.protocol)
+            );
+        }
+
+        if display.visible.is_empty() {
             continue;
         }
+        if display.ignored_count == 0 {
+            // nmap separates the host header from the port table with a blank
+            // line unless a "Not shown" summary was printed.
+            let _ = writeln!(out);
+        }
+        let visible = &display.visible;
 
         let show_version = config.service_detection;
 
@@ -248,7 +371,7 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
             );
         }
 
-        for port in &visible {
+        for port in visible {
             let port_str = format!("{}/{}", port.port, port.protocol.as_str());
             let service_name = port
                 .service
@@ -301,15 +424,6 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
 
             write_service_details(&mut out, config, port);
         }
-
-        if closed > 0 {
-            let _ = writeln!(
-                out,
-                "Not shown: {closed} closed {} ports ({})",
-                report.protocol.as_str(),
-                closed_reason(report.protocol)
-            );
-        }
     }
 
     let up = report
@@ -334,13 +448,6 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
     out
 }
 
-fn closed_reason(protocol: crate::model::Protocol) -> &'static str {
-    match protocol {
-        crate::model::Protocol::Tcp => "reset",
-        crate::model::Protocol::Udp => "port-unreach",
-    }
-}
-
 fn render_xml(config: &Config, report: &ScanReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -363,6 +470,9 @@ fn render_xml(config: &Config, report: &ScanReport) -> String {
     );
 
     for host in &report.hosts {
+        if config.open_only && !has_open_candidate(&host.ports) {
+            continue;
+        }
         let state = match host.status {
             HostStatus::Up => "up",
             HostStatus::Down => "down",
@@ -494,6 +604,11 @@ fn render_grep(config: &Config, report: &ScanReport) -> String {
     );
 
     for host in &report.hosts {
+        // Like nmap, --open suppresses hosts with no open (or possibly open) ports.
+        if config.open_only && !has_open_candidate(&host.ports) {
+            continue;
+        }
+
         let status = match host.status {
             HostStatus::Up => "Up",
             HostStatus::Down => "Down",
@@ -509,13 +624,9 @@ fn render_grep(config: &Config, report: &ScanReport) -> String {
             continue;
         }
 
-        let visible = visible_ports(config, &host.ports);
-        if visible.is_empty() {
-            continue;
-        }
-
+        let display = analyze_ports(&host.ports, config.open_only, config.verbosity);
         let mut ports = String::new();
-        for port in &visible {
+        for port in &display.visible {
             let service = port.service.as_ref();
             let name = service.map(|s| s.name.as_str()).unwrap_or("");
             let version = service.map(version_string).unwrap_or_default();
@@ -530,15 +641,19 @@ fn render_grep(config: &Config, report: &ScanReport) -> String {
             );
         }
         let ports = ports.trim_end_matches(", ");
-        let closed = closed_count(config, &host.ports);
         let _ = write!(
             out,
             "Host: {} ({})\tPorts: {ports}",
             host.ip,
             host.hostname.clone().unwrap_or_default()
         );
-        if closed > 0 {
-            let _ = write!(out, "\tIgnored State: closed ({closed})");
+        if let [ignored] = display.ignored.as_slice() {
+            let _ = write!(
+                out,
+                "\tIgnored State: {} ({})",
+                ignored.state.as_str(),
+                ignored.count
+            );
         }
         let _ = writeln!(out);
     }
@@ -571,4 +686,91 @@ pub fn print_results(config: &Config, report: &ScanReport, started: Instant) -> 
             .with_context(|| format!("failed to write grepable output to {}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(number: u16, state: PortState, reason: &str) -> PortResult {
+        PortResult {
+            port: number,
+            protocol: Protocol::Tcp,
+            state,
+            reason: reason.to_string(),
+            service: None,
+        }
+    }
+
+    #[test]
+    fn nmap_style_ignored_filtered_ports() {
+        let mut ports = Vec::new();
+        for number in 1..=990 {
+            ports.push(port(number, PortState::Filtered, "no-response"));
+        }
+        for number in 1000..1006 {
+            ports.push(port(number, PortState::Open, "syn-ack"));
+        }
+        for number in 2000..2004 {
+            ports.push(port(number, PortState::Closed, "conn-refused"));
+        }
+        let display = analyze_ports(&ports, false, 0);
+        assert_eq!(display.visible.len(), 10);
+        assert_eq!(display.ignored_count, 990);
+        assert_eq!(display.ignored.len(), 1);
+        assert_eq!(
+            format_ignored_summary(&display.ignored, Protocol::Tcp),
+            "990 filtered tcp ports (no-response)"
+        );
+    }
+
+    #[test]
+    fn closed_ports_are_shown_up_to_nmap_threshold() {
+        let ports: Vec<PortResult> = (1..=30)
+            .map(|number| port(number, PortState::Closed, "conn-refused"))
+            .collect();
+
+        let default = analyze_ports(&ports, false, 0);
+        assert!(default.visible.is_empty());
+        assert_eq!(default.ignored_count, 30);
+
+        let verbose = analyze_ports(&ports, false, 1);
+        assert_eq!(verbose.visible.len(), 30);
+        assert!(verbose.ignored.is_empty());
+    }
+
+    #[test]
+    fn open_only_consolidates_closed_and_filtered() {
+        let ports = vec![
+            port(22, PortState::Closed, "conn-refused"),
+            port(80, PortState::Open, "syn-ack"),
+            port(443, PortState::Filtered, "no-response"),
+            port(444, PortState::OpenFiltered, "no-response"),
+        ];
+        let display = analyze_ports(&ports, true, 0);
+        assert_eq!(
+            display.visible.iter().map(|p| p.port).collect::<Vec<_>>(),
+            vec![80, 444]
+        );
+        assert_eq!(
+            format_ignored_summary(&display.ignored, Protocol::Tcp),
+            "1 closed tcp port (conn-refused), 1 filtered tcp port (no-response)"
+        );
+    }
+
+    #[test]
+    fn summary_lists_larger_states_first() {
+        let mut ports = Vec::new();
+        for number in 1..=30 {
+            ports.push(port(number, PortState::Closed, "reset"));
+        }
+        for number in 100..=139 {
+            ports.push(port(number, PortState::Filtered, "no-response"));
+        }
+        let display = analyze_ports(&ports, false, 0);
+        assert_eq!(
+            format_ignored_summary(&display.ignored, Protocol::Tcp),
+            "40 filtered tcp ports (no-response), 30 closed tcp ports (reset)"
+        );
+    }
 }
