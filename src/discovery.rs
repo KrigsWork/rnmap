@@ -104,8 +104,45 @@ pub async fn discover_hosts(
     targets: &[Ipv4Addr],
     config: &Config,
 ) -> Result<Vec<(Ipv4Addr, DiscoveryResult)>> {
+    // Local-subnet hosts are discovered with ARP first when raw sockets are
+    // available. That is faster and more reliable than TCP probes because it
+    // works even for hosts that filter every TCP port.
+    let arp = if config.arp_discovery {
+        let mut timeout = config.connect_timeout.min(Duration::from_millis(500));
+        if let Some(host_timeout) = config.host_timeout {
+            timeout = timeout.min(host_timeout);
+        }
+        timeout = timeout.max(Duration::from_millis(50));
+        let ips = targets.to_vec();
+        tokio::task::spawn_blocking(move || net::arp_resolve(&ips, timeout))
+            .await
+            .unwrap_or_default()
+    } else {
+        net::ArpResult::default()
+    };
+
     let results = futures::stream::iter(targets.iter().copied())
-        .map(|ip| async move { (ip, probe(ip, config).await) })
+        .map(|ip| {
+            let arp = &arp;
+            async move {
+                if arp.attempted.contains(&ip) {
+                    let result = match arp.responded.get(&ip) {
+                        Some(latency) => DiscoveryResult {
+                            up: true,
+                            latency: Some(*latency),
+                            reason: "arp-response".to_string(),
+                        },
+                        None => DiscoveryResult {
+                            up: false,
+                            latency: None,
+                            reason: "no-response".to_string(),
+                        },
+                    };
+                    return (ip, result);
+                }
+                (ip, probe(ip, config).await)
+            }
+        })
         .buffer_unordered(config.concurrency.max(1))
         .collect::<Vec<_>>()
         .await;

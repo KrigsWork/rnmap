@@ -5,7 +5,10 @@ use futures::stream::{self, StreamExt};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use tokio::net::UdpSocket;
+
+use super::Pacer;
 
 fn dns_query(name: &str, qtype: u16, qclass: u16) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
@@ -36,7 +39,13 @@ fn udp_payload(port: u16) -> Vec<u8> {
     }
 }
 
-async fn scan_port(ip: Ipv4Addr, port: u16, config: &Config) -> (Ipv4Addr, PortResult) {
+async fn scan_port(
+    ip: Ipv4Addr,
+    port: u16,
+    config: &Config,
+    pacer: &Pacer,
+) -> (Ipv4Addr, PortResult) {
+    pacer.wait().await;
     let bind = if ip.is_loopback() {
         "127.0.0.1:0"
     } else {
@@ -99,10 +108,6 @@ async fn scan_port(ip: Ipv4Addr, port: u16, config: &Config) -> (Ipv4Addr, PortR
             Err(_) => (PortState::OpenFiltered, "no-response"),
         };
 
-    if !config.scan_delay.is_zero() {
-        tokio::time::sleep(config.scan_delay).await;
-    }
-
     (
         ip,
         PortResult {
@@ -120,10 +125,13 @@ pub async fn scan_hosts(
     ports: &[u16],
     config: &Config,
 ) -> Result<HashMap<Ipv4Addr, Vec<PortResult>>> {
+    let pacer = Arc::new(Pacer::new(config.scan_delay));
+    let pacer_ref = &pacer;
     let results: Vec<(Ipv4Addr, PortResult)> = stream::iter(hosts.iter().copied())
-        .flat_map(move |ip| {
-            let ports = ports.to_vec();
-            stream::iter(ports).map(move |port| scan_port(ip, port, config))
+        .flat_map(move |ip| stream::iter(ports.iter().copied().map(move |port| (ip, port))))
+        .map(move |(ip, port)| async move {
+            let (ip, result) = scan_port(ip, port, config, pacer_ref).await;
+            (ip, result)
         })
         .buffer_unordered(config.concurrency.max(1))
         .collect()

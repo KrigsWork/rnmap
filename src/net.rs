@@ -1,4 +1,5 @@
-use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::Ipv4Addr;
@@ -498,9 +499,317 @@ pub fn icmp_echo(dst: Ipv4Addr, timeout: Duration) -> io::Result<Option<Duration
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ArpInterface {
+    pub ifindex: i32,
+    pub ip: Ipv4Addr,
+    pub netmask: Ipv4Addr,
+    pub mac: [u8; 6],
+}
+
+/// IPv4 interfaces on Ethernet-like links that can be used for ARP probing.
+pub fn arp_interfaces() -> io::Result<Vec<ArpInterface>> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+
+        let flags = ifa.ifa_flags;
+        if (flags & libc::IFF_UP as u32) == 0 || (flags & libc::IFF_LOOPBACK as u32) != 0 {
+            continue;
+        }
+        if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        let sa = unsafe { *(ifa.ifa_addr as *const libc::sockaddr_in) };
+        if sa.sin_family != libc::AF_INET as u16 {
+            continue;
+        }
+        let Some(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str().ok() else {
+            continue;
+        };
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let mask = unsafe { *(ifa.ifa_netmask as *const libc::sockaddr_in) }
+            .sin_addr
+            .s_addr;
+        let Ok(ifindex) = if_nametoindex(name) else {
+            continue;
+        };
+        let Ok(mac) = read_interface_mac(name) else {
+            continue;
+        };
+        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+        let netmask = Ipv4Addr::from(u32::from_be(mask));
+        result.push(ArpInterface {
+            ifindex,
+            ip,
+            netmask,
+            mac,
+        });
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    Ok(result)
+}
+
+fn read_interface_mac(name: &str) -> io::Result<[u8; 6]> {
+    let content = std::fs::read_to_string(format!("/sys/class/net/{name}/address"))?;
+    let mut mac = [0u8; 6];
+    let mut parts = content.trim().split(':');
+    for byte in &mut mac {
+        let part = parts
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short MAC address"))?;
+        *byte = u8::from_str_radix(part, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid MAC address"))?;
+    }
+    Ok(mac)
+}
+
+pub fn build_arp_request(src_mac: [u8; 6], src_ip: Ipv4Addr, target_ip: Ipv4Addr) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(42);
+    frame.extend_from_slice(&[0xff; 6]);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&0x0806u16.to_be_bytes()); // ARP
+    frame.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+    frame.extend_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+    frame.push(6);
+    frame.push(4);
+    frame.extend_from_slice(&1u16.to_be_bytes()); // request
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&src_ip.octets());
+    frame.extend_from_slice(&[0u8; 6]);
+    frame.extend_from_slice(&target_ip.octets());
+    frame
+}
+
+/// Parse an Ethernet ARP reply, returning sender protocol address and MAC.
+pub fn parse_arp_reply(frame: &[u8]) -> Option<(Ipv4Addr, [u8; 6])> {
+    if frame.len() < 42 {
+        return None;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let htype = u16::from_be_bytes([frame[14], frame[15]]);
+    let ptype = u16::from_be_bytes([frame[16], frame[17]]);
+    let operation = u16::from_be_bytes([frame[20], frame[21]]);
+    if ethertype != 0x0806 || htype != 1 || ptype != 0x0800 || frame[18] != 6 || frame[19] != 4 {
+        return None;
+    }
+    if operation != 2 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&frame[22..28]);
+    let ip = Ipv4Addr::new(frame[28], frame[29], frame[30], frame[31]);
+    Some((ip, mac))
+}
+
+fn open_arp_socket(ifindex: i32) -> io::Result<OwnedFd> {
+    let protocol = (libc::ETH_P_ARP as u16).to_be() as libc::c_int;
+    let fd = cvt(unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, protocol) })?;
+    let owned = OwnedFd(fd);
+
+    let mut addr: libc::sockaddr_ll = unsafe { zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = (libc::ETH_P_ARP as u16).to_be();
+    addr.sll_ifindex = ifindex;
+    cvt(unsafe {
+        libc::bind(
+            owned.0,
+            &addr as *const _ as *const libc::sockaddr,
+            size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    })?;
+
+    const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
+    set_int_sockopt(owned.0, libc::SOL_PACKET, PACKET_IGNORE_OUTGOING, 1);
+    set_int_sockopt(owned.0, libc::SOL_SOCKET, libc::SO_RCVBUF, 4 * 1024 * 1024);
+    let flags = unsafe { libc::fcntl(owned.0, libc::F_GETFL) };
+    if flags >= 0 {
+        cvt(unsafe { libc::fcntl(owned.0, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+    }
+    Ok(owned)
+}
+
+fn send_arp_frame(fd: RawFd, ifindex: i32, frame: &[u8]) -> io::Result<usize> {
+    let mut addr: libc::sockaddr_ll = unsafe { zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = (libc::ETH_P_ARP as u16).to_be();
+    addr.sll_ifindex = ifindex;
+    addr.sll_halen = 6;
+    addr.sll_addr[..6].fill(0xff);
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            frame.as_ptr() as *const libc::c_void,
+            frame.len(),
+            0,
+            &addr as *const _ as *const libc::sockaddr,
+            size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    cvt(sent as libc::c_int).map(|n| n as usize)
+}
+
+#[derive(Debug, Default)]
+pub struct ArpResult {
+    /// Targets on an attached Ethernet subnet for which ARP probing ran.
+    pub attempted: HashSet<Ipv4Addr>,
+    /// Targets that answered ARP, with approximate round-trip latency.
+    pub responded: HashMap<Ipv4Addr, Duration>,
+}
+
+/// Resolve local-subnet targets with ARP requests. Non-local targets are
+/// ignored, and interfaces whose raw sockets are unavailable are skipped so
+/// callers can fall back to TCP-based discovery.
+pub fn arp_resolve(targets: &[Ipv4Addr], timeout: Duration) -> ArpResult {
+    let mut result = ArpResult::default();
+    let Ok(interfaces) = arp_interfaces() else {
+        return result;
+    };
+    if interfaces.is_empty() || targets.is_empty() {
+        return result;
+    }
+
+    let mut groups: Vec<(&ArpInterface, Vec<Ipv4Addr>)> = Vec::new();
+    let mut assigned = HashSet::new();
+    for iface in &interfaces {
+        let mask = u32::from(iface.netmask);
+        if mask == 0 {
+            continue;
+        }
+        let network = u32::from(iface.ip) & mask;
+        let broadcast = network | !mask;
+        let mut group = Vec::new();
+        for &target in targets {
+            if assigned.contains(&target)
+                || target.is_loopback()
+                || target == iface.ip
+                || target == Ipv4Addr::BROADCAST
+            {
+                continue;
+            }
+            let value = u32::from(target);
+            if value == network || value == broadcast || (value & mask) != network {
+                continue;
+            }
+            assigned.insert(target);
+            group.push(target);
+        }
+        if !group.is_empty() {
+            groups.push((iface, group));
+        }
+    }
+
+    let timeout = timeout.max(Duration::from_millis(50));
+    for (iface, group) in groups {
+        let Ok(fd) = open_arp_socket(iface.ifindex) else {
+            continue;
+        };
+        let mut send_times: HashMap<Ipv4Addr, Instant> = HashMap::new();
+        let mut unanswered: HashSet<Ipv4Addr> = HashSet::new();
+        for &target in &group {
+            let frame = build_arp_request(iface.mac, iface.ip, target);
+            let now = Instant::now();
+            if send_arp_frame(fd.0, iface.ifindex, &frame).is_ok() {
+                send_times.insert(target, now);
+                unanswered.insert(target);
+                result.attempted.insert(target);
+            }
+        }
+        if unanswered.is_empty() {
+            continue;
+        }
+
+        let started = Instant::now();
+        let mut resent = false;
+        let mut buf = [0u8; 2048];
+        loop {
+            let elapsed = started.elapsed();
+            if unanswered.is_empty() || elapsed >= timeout {
+                break;
+            }
+            if !resent && elapsed >= timeout / 2 {
+                resent = true;
+                for &target in &unanswered {
+                    let frame = build_arp_request(iface.mac, iface.ip, target);
+                    let _ = send_arp_frame(fd.0, iface.ifindex, &frame);
+                }
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let wait = if !resent {
+                remaining.min(timeout / 2)
+            } else {
+                remaining
+            };
+            let wait_ms = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pollfd = libc::pollfd {
+                fd: fd.0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let polled = unsafe { libc::poll(&mut pollfd, 1, wait_ms) };
+            if polled < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if polled == 0 || (pollfd.revents & libc::POLLIN) == 0 {
+                continue;
+            }
+            loop {
+                match recv_raw(fd.0, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some((ip, _mac)) = parse_arp_reply(&buf[..n])
+                            && unanswered.remove(&ip)
+                            && let Some(sent) = send_times.get(&ip)
+                        {
+                            result.responded.insert(ip, sent.elapsed());
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_and_parse_arp() {
+        let src_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let target = Ipv4Addr::new(192, 168, 1, 20);
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        let req = build_arp_request(mac, src_ip, target);
+        assert_eq!(req.len(), 42);
+        assert_eq!(&req[0..6], &[0xff; 6]);
+        assert_eq!(&req[6..12], &mac);
+        assert_eq!(&req[12..14], &[0x08, 0x06]);
+        assert_eq!(parse_arp_reply(&req), None);
+
+        let mut reply = req.clone();
+        reply[20..22].copy_from_slice(&2u16.to_be_bytes());
+        reply[22..28].copy_from_slice(&mac);
+        reply[28..32].copy_from_slice(&target.octets());
+        assert_eq!(parse_arp_reply(&reply), Some((target, mac)));
+    }
 
     #[test]
     fn build_and_parse_syn() {

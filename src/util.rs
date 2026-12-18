@@ -1,5 +1,8 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn is_root() -> bool {
@@ -106,6 +109,33 @@ pub fn shuffle<T>(items: &mut [T]) {
     }
 }
 
+pub fn parse_target_list(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.extend(line.split_whitespace().map(str::to_string));
+    }
+    out
+}
+
+/// Read targets (or excludes) from a file like nmap's -iL/--excludefile.
+/// A path of `-` reads from standard input.
+pub fn read_targets_file(path: &Path) -> Result<Vec<String>> {
+    let content = if path == Path::new("-") {
+        let mut content = String::new();
+        std::io::stdin()
+            .read_to_string(&mut content)
+            .context("failed to read targets from stdin")?;
+        content
+    } else {
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?
+    };
+    Ok(parse_target_list(&content))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +158,13 @@ mod tests {
     #[test]
     fn escaping() {
         assert_eq!(xml_escape("a<b&c\"d"), "a&lt;b&amp;c&quot;d");
+    }
+
+    #[test]
+    fn target_list_parsing() {
+        assert_eq!(
+            parse_target_list("# comment\n10.0.0.1 10.0.0.2 # inline\n\n host.example\n"),
+            vec!["10.0.0.1", "10.0.0.2", "host.example"]
+        );
     }
 }

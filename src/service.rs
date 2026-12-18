@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::model::{Fingerprint, Protocol, ServiceInfo, SslInfo};
 use crate::ports;
+use crate::probes;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -312,6 +313,8 @@ struct HttpMeta {
     x_powered_by: Option<String>,
     location: Option<String>,
     content_type: Option<String>,
+    allow: Option<String>,
+    headers: Vec<String>,
     body: String,
     is_http: bool,
 }
@@ -330,19 +333,58 @@ fn parse_http_response(data: &[u8]) -> HttpMeta {
         ..Default::default()
     };
     for line in lines {
+        let line = line.trim();
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
+        let lower = key.trim().to_ascii_lowercase();
         let value = value.trim().to_string();
-        match key.trim().to_ascii_lowercase().as_str() {
+        if !is_http {
+            continue;
+        }
+        if !line.is_empty() {
+            meta.headers.push(line.to_string());
+        }
+        match lower.as_str() {
             "server" => meta.server = Some(value),
             "x-powered-by" => meta.x_powered_by = Some(value),
             "location" => meta.location = Some(value),
             "content-type" => meta.content_type = Some(value),
+            "allow" => meta.allow = Some(value),
             _ => {}
         }
     }
     meta
+}
+
+fn is_security_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "strict-transport-security"
+            | "content-security-policy"
+            | "content-security-policy-report-only"
+            | "x-content-type-options"
+            | "x-frame-options"
+            | "x-xss-protection"
+            | "referrer-policy"
+            | "permissions-policy"
+            | "cross-origin-opener-policy"
+            | "cross-origin-embedder-policy"
+            | "cross-origin-resource-policy"
+            | "expect-ct"
+            | "public-key-pins"
+    )
+}
+
+fn security_headers(headers: &[String]) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| is_security_header(name.trim()))
+        })
+        .cloned()
+        .collect()
 }
 
 fn extract_title(body: &str) -> Option<String> {
@@ -473,6 +515,7 @@ async fn detect_http(
     use_tls: bool,
     port_name: &str,
     connect_timeout: Duration,
+    config: &Config,
 ) -> Option<ServiceInfo> {
     const PROBES: [(&str, &str, &str); 3] = [
         ("GetRequest", "GET", "/"),
@@ -528,10 +571,40 @@ async fn detect_http(
         });
     }
 
-    let (product, version) = http_product(&meta);
-    let info = meta.location.as_ref().map(|l| format!("redirect: {l}"));
+    let (mut product, mut version) = http_product(&meta);
+    let mut info = meta.location.as_ref().map(|l| format!("redirect: {l}"));
+    let mut hostname = None;
+    let mut cpe = Vec::new();
+    if product.is_none()
+        && let Some(matched) = probes::match_banner("GetRequest", primary_data, config)
+    {
+        product = matched.product;
+        if version.is_none() {
+            version = matched.version;
+        }
+        if info.is_none() {
+            info = matched.info;
+        }
+        hostname = matched.hostname;
+        cpe = matched.cpe;
+    }
     let http_title = site_title(&meta);
     let fingerprints = build_fingerprints(&responses);
+    let options_meta = responses
+        .iter()
+        .find(|(name, _)| name == "HTTPOptions")
+        .map(|(_, data)| parse_http_response(data))
+        .filter(|options| options.is_http);
+    let allow = options_meta
+        .as_ref()
+        .and_then(|options| options.allow.clone())
+        .or_else(|| meta.allow.clone());
+    let http_methods = allow
+        .map(|value| format!("Supported Methods: {value}"))
+        .filter(|value| !value.trim().is_empty());
+    let http_headers = meta.headers.clone();
+    let http_security_headers = security_headers(&http_headers);
+    let http_server = meta.server.clone();
     let name = if use_tls {
         let inner = match port_name {
             "unknown" | "http" | "http-proxy" | "https" => "https",
@@ -547,10 +620,16 @@ async fn detect_http(
         product,
         version,
         info,
+        hostname,
+        cpe,
         banner: first_line(primary_data),
         ssl,
         fingerprints,
         http_title,
+        http_headers,
+        http_methods,
+        http_server,
+        http_security_headers,
     })
 }
 
@@ -835,7 +914,7 @@ pub async fn detect(
             {
                 drop(stream);
                 if let Some(info) =
-                    detect_http(ip, port, &host, true, &port_name, connect_timeout).await
+                    detect_http(ip, port, &host, true, &port_name, connect_timeout, config).await
                 {
                     return Some(info);
                 }
@@ -855,7 +934,7 @@ pub async fn detect(
             if data.starts_with(b"HTTP/") {
                 drop(stream);
                 if let Some(info) =
-                    detect_http(ip, port, &host, true, &port_name, connect_timeout).await
+                    detect_http(ip, port, &host, true, &port_name, connect_timeout, config).await
                 {
                     return Some(info);
                 }
@@ -870,7 +949,7 @@ pub async fn detect(
         // TLS failed: maybe plain HTTP is running on a TLS-looking port.
         if is_https_port(port)
             && let Some(info) =
-                detect_http(ip, port, &host, false, &port_name, connect_timeout).await
+                detect_http(ip, port, &host, false, &port_name, connect_timeout, config).await
         {
             return Some(info);
         }
@@ -882,7 +961,8 @@ pub async fn detect(
 
     // Plain HTTP --------------------------------------------------------
     if http_port(port)
-        && let Some(info) = detect_http(ip, port, &host, false, &port_name, connect_timeout).await
+        && let Some(info) =
+            detect_http(ip, port, &host, false, &port_name, connect_timeout, config).await
     {
         return Some(info);
     }
@@ -916,7 +996,7 @@ pub async fn detect(
             http_probe(ip, port, &host, false, "GET", "/", connect_timeout).await
             && probe_data.starts_with(b"HTTP/")
             && let Some(info) =
-                detect_http(ip, port, &host, false, &port_name, connect_timeout).await
+                detect_http(ip, port, &host, false, &port_name, connect_timeout, config).await
         {
             return Some(info);
         }
@@ -927,7 +1007,7 @@ pub async fn detect(
             if tls_data.starts_with(b"HTTP/") {
                 drop(tls_stream);
                 if let Some(info) =
-                    detect_http(ip, port, &host, true, &port_name, connect_timeout).await
+                    detect_http(ip, port, &host, true, &port_name, connect_timeout, config).await
                 {
                     return Some(info);
                 }
@@ -952,7 +1032,9 @@ pub async fn detect(
     let text = String::from_utf8_lossy(&data);
     if text.starts_with("HTTP/") {
         drop(stream);
-        if let Some(info) = detect_http(ip, port, &host, false, &port_name, connect_timeout).await {
+        if let Some(info) =
+            detect_http(ip, port, &host, false, &port_name, connect_timeout, config).await
+        {
             return Some(info);
         }
     }
@@ -974,6 +1056,15 @@ pub async fn detect(
     } else if text.starts_with("220") {
         Some(parse_ftp_smtp(&data))
     } else {
-        Some(parse_generic(&data, &port_name))
+        let mut info = parse_generic(&data, &port_name);
+        if info.product.is_none()
+            && let Some(matched) = probes::match_banner("NULL", &data, config)
+        {
+            probes::enrich_service(&mut info, matched, false);
+            if info.banner.is_none() {
+                info.banner = first_line(&data);
+            }
+        }
+        Some(info)
     }
 }

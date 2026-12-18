@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use futures::stream;
 use ipnet::Ipv4Net;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -200,33 +202,40 @@ async fn resolve_input(spec: &str) -> Result<Vec<Target>> {
     Ok(vec![expand_hostname_target(spec).await?])
 }
 
-async fn expand_spec(spec: &str) -> Result<Vec<Ipv4Addr>> {
-    let mut ips: Vec<Ipv4Addr> = Vec::new();
-    for target in resolve_input(spec).await? {
-        ips.push(target.ip);
-        ips.extend(target.other_addresses);
-    }
-    Ok(ips)
-}
+const DNS_LOOKUP_CONCURRENCY: usize = 32;
 
 pub async fn resolve_targets(inputs: &[String], excludes: &[String]) -> Result<Vec<Target>> {
     let mut excluded = BTreeSet::new();
-    for spec in excludes {
-        for ip in expand_spec(spec)
-            .await
-            .with_context(|| format!("invalid exclude target: {spec}"))?
-        {
-            excluded.insert(ip);
+    let exclude_lists: Vec<Result<Vec<Target>>> = stream::iter(excludes.iter().cloned())
+        .map(|spec| async move {
+            resolve_input(&spec)
+                .await
+                .with_context(|| format!("invalid exclude target: {spec}"))
+        })
+        .buffered(DNS_LOOKUP_CONCURRENCY)
+        .collect()
+        .await;
+    for result in exclude_lists {
+        for target in result? {
+            excluded.insert(target.ip);
+            excluded.extend(target.other_addresses);
         }
     }
 
+    let input_lists: Vec<Result<Vec<Target>>> = stream::iter(inputs.iter().cloned())
+        .map(|spec| async move {
+            resolve_input(&spec)
+                .await
+                .with_context(|| format!("invalid target: {spec}"))
+        })
+        .buffered(DNS_LOOKUP_CONCURRENCY)
+        .collect()
+        .await;
+
     let mut targets: Vec<Target> = Vec::new();
     let mut seen = BTreeSet::new();
-    for spec in inputs {
-        for mut target in resolve_input(spec)
-            .await
-            .with_context(|| format!("invalid target: {spec}"))?
-        {
+    for result in input_lists {
+        for mut target in result? {
             target.other_addresses.retain(|ip| !excluded.contains(ip));
             if excluded.contains(&target.ip) {
                 continue;

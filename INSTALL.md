@@ -53,7 +53,7 @@ cmake --version
 ## 2. Быстрая установка скриптом (рекомендуется)
 
 ```bash
-git clone https://github.com/<ваш-логин>/rnmap.git
+git clone https://github.com/KrigsWork/rnmap.git
 cd rnmap
 ./scripts/install.sh
 ```
@@ -78,7 +78,7 @@ hash -r
 ## 3. Ручная сборка и установка
 
 ```bash
-git clone https://github.com/<ваш-логин>/rnmap.git
+git clone https://github.com/KrigsWork/rnmap.git
 cd rnmap
 cargo build --release --locked
 install -Dm755 target/release/rnmap "$HOME/.local/bin/rnmap"
@@ -167,9 +167,13 @@ sudo rm -f /usr/local/bin/rnmap
   в DNS-фильтрации VPN (например, Mullvad DNS content blocking), отсутствии
   записи A или опечатке в имени. Можно указать IP напрямую или временно добавить
   запись в `/etc/hosts`.
-- **`-sC: NSE scripts ...`** — в старых сборках; в актуальной версии `-sC`
-  запускает встроенные безопасные проверки (`http-title`, `ssl-cert`,
-  HTTP/TLS-фингерпринты). Полноценный NSE/Lua пока не реализован.
+- **`-sC: NSE scripts ...`** — в старых сборках; в актуальной версии `-sC`,
+  `--default-scripts` и `--script default|safe|all|<имя или маска>` запускают
+  встроенные безопасные проверки (`http-title`, `http-headers`, `http-methods`,
+  `http-server-header`, `http-security-headers`, `ssl-cert`, `banner`).
+  Полноценный NSE/Lua пока не реализован; `-sV` дополнительно использует
+  `match`/`softmatch` из `nmap-service-probes` для проб `NULL` и `GetRequest`
+  (`--servicedb FILE`).
 
 ## 8. Публикация на GitHub
 

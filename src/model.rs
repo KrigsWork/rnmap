@@ -63,10 +63,16 @@ pub struct ServiceInfo {
     pub product: Option<String>,
     pub version: Option<String>,
     pub info: Option<String>,
+    pub hostname: Option<String>,
     pub banner: Option<String>,
     pub ssl: Option<SslInfo>,
     pub fingerprints: Vec<Fingerprint>,
     pub http_title: Option<String>,
+    pub http_headers: Vec<String>,
+    pub http_methods: Option<String>,
+    pub http_server: Option<String>,
+    pub http_security_headers: Vec<String>,
+    pub cpe: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,13 +130,24 @@ impl HostResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct ScanReport {
-    pub args: String,
-    pub started: SystemTime,
-    pub finished: SystemTime,
+pub struct ScanInfo {
     pub scan_type: String,
     pub protocol: Protocol,
     pub ports_count: usize,
     pub services: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanReport {
+    pub args: String,
+    pub started: SystemTime,
+    pub finished: SystemTime,
+    pub scans: Vec<ScanInfo>,
     pub hosts: Vec<HostResult>,
+}
+
+impl ScanReport {
+    pub fn is_ping_only(&self) -> bool {
+        self.scans.iter().all(|scan| scan.scan_type == "ping")
+    }
 }

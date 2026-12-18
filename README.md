@@ -25,7 +25,7 @@
 
 **rnmap** — независимая реализация сетевого сканера на Rust с интерфейсом и форматами вывода в стиле nmap. Я переписал основные техники сканирования с нуля: raw-пакеты, асинхронный connect-скан, UDP, обнаружение хостов, определение сервисов, TLS-рукопожатия и HTTP-фингерпринты.
 
-Один бинарник для Linux. Знакомые флаги. Привычный normal/XML/grepable вывод, который можно парсить теми же инструментами, что и результаты nmap.
+Один бинарник для Linux. Знакомые флаги. Привычный normal/XML/grepable вывод, который можно парсить теми же инструментами, что и результаты nmap. Поддерживаются комбинированные TCP+UDP сканы, списки целей из файлов, выбор встроенных проверок через `--script`, ARP-обнаружение локальных хостов и match/softmatch-правила `nmap-service-probes` как fallback для `-sV`.
 
 > [!WARNING]
 > Сканируйте только те сети и хосты, на которые у вас есть явное разрешение.
@@ -46,34 +46,40 @@
 
 | Техника | Флаг | Описание |
 |---------|------|----------|
-| TCP SYN | `-sS` | Raw-пакеты (`AF_INET/SOCK_RAW` + `IP_HDRINCL`), приём ответов через `AF_PACKET`, ретрансмиссии, rate limiting. Нужен root или `CAP_NET_RAW`. |
+| TCP SYN | `-sS` | Raw-пакеты (`AF_INET/SOCK_RAW` + `IP_HDRINCL`), приём ответов через `AF_PACKET`, таймеры ретрансмиссий на бинарной куче, rate limiter. Нужен root или `CAP_NET_RAW`. |
 | TCP connect | `-sT` | Асинхронный `tokio`-скан без привилегий. Режим по умолчанию для обычного пользователя. |
 | TCP FIN | `-sF` | Скрытый скан с флагом FIN: `closed` при RST, иначе `open\|filtered`. |
 | TCP NULL | `-sN` | Скан с пустым набором флагов. |
 | TCP Xmas | `-sX` | Скан с флагами FIN+PSH+URG. |
 | TCP ACK | `-sA` | Картирование правил файрвола: `unfiltered` / `filtered`. |
 | UDP | `-sU` | Пустые и протокольные пробы (DNS, NTP, SNMP, SSDP и др.), состояния `open`, `closed`, `open\|filtered`. |
-| Host discovery | `-sn` | TCP-connect пробы по популярным портам, ICMP echo (`-PE`) и fallback на ICMP при наличии привилегий. |
+| Комбинированные сканы | `-sS -sU`, `-sT -sU`, ... | Один TCP-скан можно объединить с UDP; порты, XML `<scaninfo>` и сводки ignored-состояний ведутся отдельно по протоколам. |
+| Host discovery | `-sn` | ARP-запросы для локальных Ethernet-подсетей (автоматически и по `-PR`, при raw-правах), TCP-connect пробы по популярным портам и ICMP echo (`-PE`); `--disable-arp-ping` отключает ARP. |
 
-### Определение сервисов и `-sC`
+### Определение сервисов, `-sC` и `--script`
 
 - HTTP-пробы `GET /`, `OPTIONS /` и запрос несуществующего пути.
-- Разбор статуса, заголовков `Server` / `X-Powered-By`, `Content-Type`, `Location` и тела ответа.
+- Разбор статуса, заголовков `Server` / `X-Powered-By`, `Content-Type`, `Location`, `Allow` и тела ответа.
 - `fingerprint-strings` для неопознанных сервисов — как в nmap.
 - SSH, FTP, SMTP, MySQL, Redis, Memcached, PostgreSQL и generic-баннеры.
 - Реальное TLS-рукопожатие: `ssl-cert` с Subject/CN, SAN и сроком действия, negotiated ALPN (`tls-alpn`), HTTPS-запрос внутри TLS.
 - Определение HTTP и TLS на нестандартных портах.
-- Встроенные безопасные проверки `-sC`: `http-title`, `ssl-cert`, HTTP/TLS-фингерпринты и ALPN. `-A` включает `-sV` и эти проверки.
-- Имена сервисов и top-ports из `/usr/share/nmap/nmap-services` (если установлен nmap), со встроенным fallback.
+- Встроенные безопасные проверки включаются через `-sC` / `--default-scripts`, `-A` (вместе с `-sV`) или явно через `--script`:
+  - `http-title`, `http-headers`, `http-methods`, `http-server-header`, `http-security-headers` (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy и др.);
+  - `ssl-cert`, `banner`;
+  - поддерживаются `default`, `safe`, `all` и простые маски (`http-*`, `*cert`); неизвестные имена скриптов выводят предупреждение и пропускаются.
+- Fallback на правила `nmap-service-probes`: для проб `NULL` и `GetRequest` разбираются `match`/`softmatch` (product, version, info, hostname, CPE), включая подстановки `$1..$9`, `$SUBST()`, `$P()`, `$I()`. Полный движок всех TCP/UDP-проб nmap пока не реализован. Файл по умолчанию — `/usr/share/nmap/nmap-service-probes`, переопределяется через `--servicedb FILE` или `RNMAP_SERVICEDB`.
+- Имена сервисов, top-ports и имена портов из `/usr/share/nmap/nmap-services` (если установлен nmap), с кэшированием и встроенным fallback.
 
 ### Цели, порты и вывод
 
 - IPv4-адреса, CIDR, диапазоны (`192.168.1.1-10`, `192.168.1.1-192.168.1.50`), сокращения (`192.168.1.1,3,5`), hostnames.
+- Списки целей `-iL FILE` (`-` читает stdin) и список исключений `--excludefile FILE`; комментарии `#` поддерживаются. DNS-имена резолвятся конкурентно.
 - Для hostname сканируется первый IPv4-адрес, остальные выводятся как `Other addresses ... (not scanned)` — поведение nmap по умолчанию.
-- Порты: списки, диапазоны, `-p-`, `-F`, `--top-ports N`, `T:`/`U:`-префиксы, `--exclude-ports`, `--exclude`.
-- Вывод: normal, XML (`<nmaprun>`) и grepable (`-oN`, `-oX`, `-oG`, `-oA`), `--open`, `--reason`, `-v`, `-vv`, `--randomize-hosts`, `-n`.
+- Порты: списки, диапазоны, `-p-`, `-F`, `--top-ports N`, имена сервисов (`-p http,https,domain`), `T:`/`U:`-префиксы, `--exclude-ports`, `--exclude`.
+- Вывод: normal, XML (`<nmaprun>`), grepable (`-oN`, `-oX`, `-oG`, `-oA`) с отдельными `<scaninfo>` и протоколами портов для комбинированных сканов; `--open`, `--reason`, `-v`, `-vv`, `--randomize-hosts`, `-n`.
 - Тайминги: `-T0`..`-T5`, `--min-rate`, `--max-rate`, `--scan-delay`, `--connect-timeout`, `--host-timeout`, `--max-retries`, `--max-concurrency`.
-- Сеть: `-e` / `--iface`, `-g` / `--source-port`, `--privileged`, `--unprivileged`.
+- Сеть: `-e` / `--iface`, `-g` / `--source-port`, `--privileged`, `--unprivileged`, `--disable-arp-ping`.
 
 ## 🎬 Демо
 
@@ -187,7 +193,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo build --release --locked
 ```
 
-Юнит-тесты покрывают сборку и разбор пакетов, контрольные суммы, парсинг портов, целей и raw-техник.
+Юнит-тесты покрывают сборку и разбор IPv4/TCP/ICMP/ARP-пакетов, контрольные суммы, парсинг портов и имён сервисов, списки целей, разбор `nmap-service-probes`, raw-техники и мультипротокольный вывод.
 
 <details>
 <summary><b>Проверка на localhost и бенчмарк</b></summary>
@@ -203,15 +209,18 @@ rnmap -sT -Pn -sV -p 8080 127.0.0.1
 ./scripts/benchmark.sh 127.0.0.1 -
 ```
 
-Замеры на localhost (release-сборка, 65535 TCP-портов, 2026-12-16):
+Замеры на localhost (release-сборка, 65535 TCP-портов, 2026-12-18; время зависит от нагрузки):
 
 | Режим | Время |
 |-------|-------|
-| `rnmap -sT -Pn -p-` | ~1.9 с |
-| `nmap -sT -Pn -p-` | ~1.9 с |
-| `rnmap -sS -Pn -p-` (по умолчанию, 10k pps) | ~6.6 с |
-| `rnmap -sS -Pn -p- --min-rate 100000` | ~1.3 с |
+| `rnmap -sT -Pn -p-` | ~1.6–2.0 с |
+| `nmap -sT -Pn -p-` | ~1.6–2.6 с |
+| `rnmap -sS -Pn -p-` (по умолчанию, 25k pps) | ~2.7 с |
+| `rnmap -sS -Pn -p- --min-rate 100000` | ~0.7–1.3 с |
 | `nmap -sS -Pn -p-` | ~2.0 с |
+
+Connect-замеры выполнены без root. SYN-замеры — в `unshare -Urn` на loopback;
+по умолчанию `-sS` ограничен 25 000 пакетов/с, а `--min-rate` поднимает темп.
 
 </details>
 
@@ -230,13 +239,14 @@ src/
   target.rs        разбор целей, CIDR/диапазоны, DNS, исключения
   ports.rs         разбор портов, top-ports, nmap-services, имена сервисов
   model.rs         структуры отчёта (HostResult, PortResult, ScanReport ...)
-  discovery.rs     обнаружение хостов (TCP-connect, ICMP echo)
+  discovery.rs     обнаружение хостов (ARP, TCP-connect, ICMP echo)
   scan/mod.rs      оркестрация: discovery -> скан портов -> -sV -> отчёт
   scan/connect.rs  асинхронный TCP connect-скан
   scan/syn.rs      raw TCP-скан: SYN/FIN/NULL/Xmas/ACK, rate limiter, ретрансмиссии
   scan/udp.rs      UDP-скан и протокольные пробы
-  net.rs           сборка/разбор IPv4/TCP/ICMP, контрольные суммы, сокеты
-  service.rs       определение сервисов, TLS и HTTP-фингерпринтов
+  probes.rs        парсер nmap-service-probes (match/softmatch для NULL/GetRequest)
+  net.rs           сборка/разбор IPv4/TCP/ICMP/ARP, контрольные суммы, сокеты
+  service.rs       определение сервисов, TLS, HTTP-фингерпринтов и встроенные скрипты
   output.rs        normal / XML / grepable рендеринг и запись файлов
   util.rs          время, экранирование, длительности, перемешивание
 scripts/
@@ -251,12 +261,13 @@ assets/
 
 ### Дорожная карта
 
-1. Парсер `nmap-service-probes` — оригинальные пробы и сигнатуры nmap.
-2. Расширение встроенных проверок: `http-headers`, `http-methods`, `banner`, `ssl-enum-ciphers`.
-3. IPv6: connect-скан, ping, базовая поддержка `-6`.
-4. Дополнительные raw-техники: `-sM`, `-sW`, `-sI`.
-5. Определение ОС по TCP/IP-отпечаткам.
-6. Встраиваемый Lua-движок для NSE.
+1. Полный движок проб `nmap-service-probes`: остальные TCP/UDP-пробы и более
+   широкое покрытие PCRE-конструкций (сейчас fallback работает для `NULL` и
+   `GetRequest`).
+2. IPv6: connect-скан, ping, базовая поддержка `-6`.
+3. Определение ОС по TCP/IP-отпечаткам.
+4. Встраиваемый Lua-движок для NSE и больше встроенных безопасных проверок.
+5. Дополнительные raw-техники (`-sM`, `-sW`, `-sI`, `-sO`) и обход защиты.
 
 ## 👤 Автор
 

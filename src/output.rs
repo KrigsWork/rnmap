@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::model::{HostStatus, PortResult, PortState, Protocol, ScanReport, ServiceInfo};
 use crate::util;
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::time::Instant;
@@ -11,6 +11,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
 struct IgnoredState {
+    protocol: Protocol,
     state: PortState,
     count: usize,
     reasons: Vec<(String, usize)>,
@@ -51,62 +52,91 @@ fn is_ignored_state(state: PortState, count: usize, open_only: bool, verbosity: 
     count > max_per_state
 }
 
+const PROTOCOLS: [Protocol; 2] = [Protocol::Tcp, Protocol::Udp];
+const STATES: [PortState; 5] = [
+    PortState::Closed,
+    PortState::Open,
+    PortState::Filtered,
+    PortState::Unfiltered,
+    PortState::OpenFiltered,
+];
+
+fn state_index(state: PortState) -> usize {
+    match state {
+        PortState::Closed => 0,
+        PortState::Open => 1,
+        PortState::Filtered => 2,
+        PortState::Unfiltered => 3,
+        PortState::OpenFiltered => 4,
+    }
+}
+
+fn protocol_index(protocol: Protocol) -> usize {
+    match protocol {
+        Protocol::Tcp => 0,
+        Protocol::Udp => 1,
+    }
+}
+
+fn protocol_rank(protocol: Protocol) -> u8 {
+    match protocol {
+        Protocol::Tcp => 0,
+        Protocol::Udp => 1,
+    }
+}
+
 fn analyze_ports(ports: &[PortResult], open_only: bool, verbosity: u8) -> PortDisplay<'_> {
-    const STATES: [PortState; 5] = [
-        PortState::Closed,
-        PortState::Open,
-        PortState::Filtered,
-        PortState::Unfiltered,
-        PortState::OpenFiltered,
-    ];
-
-    let state_index = |state: PortState| -> usize {
-        match state {
-            PortState::Closed => 0,
-            PortState::Open => 1,
-            PortState::Filtered => 2,
-            PortState::Unfiltered => 3,
-            PortState::OpenFiltered => 4,
-        }
-    };
-
-    let mut counts = [0usize; STATES.len()];
-    let mut reason_maps: [BTreeMap<String, usize>; STATES.len()] =
-        std::array::from_fn(|_| BTreeMap::new());
+    let slots = PROTOCOLS.len() * STATES.len();
+    let mut counts = [0usize; 10];
+    let mut reason_maps: [BTreeMap<String, usize>; 10] = std::array::from_fn(|_| BTreeMap::new());
     for port in ports {
-        let idx = state_index(port.state);
+        let idx = protocol_index(port.protocol) * STATES.len() + state_index(port.state);
         counts[idx] += 1;
         *reason_maps[idx].entry(port.reason.clone()).or_insert(0) += 1;
     }
+    debug_assert_eq!(counts.len(), slots);
 
     let mut ignored: Vec<IgnoredState> = Vec::new();
+    let mut ignored_keys: BTreeSet<(u8, u8)> = BTreeSet::new();
     let mut ignored_count = 0usize;
-    for (idx, state) in STATES.iter().enumerate() {
-        let count = counts[idx];
-        if !is_ignored_state(*state, count, open_only, verbosity) {
-            continue;
+    for (p_idx, protocol) in PROTOCOLS.iter().enumerate() {
+        for (s_idx, state) in STATES.iter().enumerate() {
+            let idx = p_idx * STATES.len() + s_idx;
+            let count = counts[idx];
+            if !is_ignored_state(*state, count, open_only, verbosity) {
+                continue;
+            }
+            ignored_count += count;
+            ignored_keys.insert((p_idx as u8, s_idx as u8));
+            let mut reasons: Vec<(String, usize)> = reason_maps[idx]
+                .iter()
+                .map(|(reason, reason_count)| (reason.clone(), *reason_count))
+                .collect();
+            reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ignored.push(IgnoredState {
+                protocol: *protocol,
+                state: *state,
+                count,
+                reasons,
+            });
         }
-        ignored_count += count;
-        let mut reasons: Vec<(String, usize)> = reason_maps[idx]
-            .iter()
-            .map(|(reason, reason_count)| (reason.clone(), *reason_count))
-            .collect();
-        reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ignored.push(IgnoredState {
-            state: *state,
-            count,
-            reasons,
-        });
     }
     ignored.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
             .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
+            .then_with(|| protocol_rank(a.protocol).cmp(&protocol_rank(b.protocol)))
     });
 
     let visible = ports
         .iter()
-        .filter(|port| !ignored.iter().any(|entry| entry.state == port.state))
+        .filter(|port| {
+            let key = (
+                protocol_index(port.protocol) as u8,
+                state_index(port.state) as u8,
+            );
+            !ignored_keys.contains(&key)
+        })
         .collect();
 
     PortDisplay {
@@ -125,7 +155,7 @@ fn has_open_candidate(ports: &[PortResult]) -> bool {
     })
 }
 
-fn format_ignored_summary(ignored: &[IgnoredState], protocol: Protocol) -> String {
+fn format_ignored_summary(ignored: &[IgnoredState]) -> String {
     let mut parts = Vec::new();
     for entry in ignored {
         let plural = if entry.count == 1 { "" } else { "s" };
@@ -133,7 +163,7 @@ fn format_ignored_summary(ignored: &[IgnoredState], protocol: Protocol) -> Strin
             parts.push(format!(
                 "{count} {} {} port{plural} ({reason})",
                 entry.state.as_str(),
-                protocol.as_str()
+                entry.protocol.as_str()
             ));
         }
     }
@@ -159,6 +189,32 @@ fn host_label(host: &crate::model::HostResult) -> String {
         Some(name) => format!("{name} ({})", host.ip),
         None => host.ip.to_string(),
     }
+}
+
+fn write_http_headers_xml(service: &ServiceInfo) -> Option<String> {
+    if service.http_headers.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for header in &service.http_headers {
+        let _ = writeln!(text, "{header}");
+    }
+    Some(text)
+}
+
+fn write_http_security_xml(service: &ServiceInfo) -> Option<String> {
+    if service.http_headers.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    if service.http_security_headers.is_empty() {
+        let _ = writeln!(text, "No known security headers found");
+    } else {
+        for header in &service.http_security_headers {
+            let _ = writeln!(text, "{header}");
+        }
+    }
+    Some(text)
 }
 
 fn write_service_details(out: &mut String, config: &Config, port: &PortResult) {
@@ -190,10 +246,55 @@ fn write_service_details(out: &mut String, config: &Config, port: &PortResult) {
         }
     }
 
-    if config.default_scripts
+    if config.has_script("http-title")
         && let Some(title) = &service.http_title
     {
         let _ = writeln!(out, "|_http-title: {title}");
+    }
+
+    if config.has_script("http-headers") && !service.http_headers.is_empty() {
+        let _ = writeln!(out, "| http-headers:");
+        for header in &service.http_headers {
+            let _ = writeln!(out, "|   {header}");
+        }
+        let _ = writeln!(out, "|_  (Request type: GET)");
+    }
+
+    if config.has_script("http-methods")
+        && let Some(methods) = &service.http_methods
+    {
+        let _ = writeln!(out, "|_http-methods: {methods}");
+    }
+
+    if config.has_script("http-server-header")
+        && let Some(server) = &service.http_server
+    {
+        let _ = writeln!(out, "|_http-server-header: {server}");
+    }
+
+    if config.has_script("http-security-headers") && !service.http_headers.is_empty() {
+        if service.http_security_headers.is_empty() {
+            let _ = writeln!(
+                out,
+                "|_http-security-headers: No known security headers found"
+            );
+        } else {
+            let _ = writeln!(out, "| http-security-headers:");
+            let total = service.http_security_headers.len();
+            for (index, header) in service.http_security_headers.iter().enumerate() {
+                if index + 1 == total {
+                    let _ = writeln!(out, "|_  {header}");
+                } else {
+                    let _ = writeln!(out, "|   {header}");
+                }
+            }
+        }
+    }
+
+    if config.has_script("banner")
+        && let Some(banner) = &service.banner
+    {
+        let _ = writeln!(out, "|_banner: {banner}");
     }
 
     if let Some(ssl) = &service.ssl {
@@ -284,7 +385,7 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
             let _ = writeln!(out, "Other addresses for {name} (not scanned): {others}");
         }
 
-        if report.scan_type == "ping" || host.ports.is_empty() {
+        if report.is_ping_only() || host.ports.is_empty() {
             continue;
         }
 
@@ -302,7 +403,7 @@ fn render_normal(config: &Config, report: &ScanReport, elapsed: std::time::Durat
             let _ = writeln!(
                 out,
                 "Not shown: {}",
-                format_ignored_summary(&display.ignored, report.protocol)
+                format_ignored_summary(&display.ignored)
             );
         }
 
@@ -460,14 +561,16 @@ fn render_xml(config: &Config, report: &ScanReport) -> String {
         util::xml_escape(&util::format_time(report.started)),
         VERSION
     );
-    let _ = writeln!(
-        out,
-        r#"<scaninfo type="{}" protocol="{}" numservices="{}" services="{}"/>"#,
-        report.scan_type,
-        report.protocol.as_str(),
-        report.ports_count,
-        util::xml_escape(&report.services)
-    );
+    for scan in &report.scans {
+        let _ = writeln!(
+            out,
+            r#"<scaninfo type="{}" protocol="{}" numservices="{}" services="{}"/>"#,
+            scan.scan_type,
+            scan.protocol.as_str(),
+            scan.ports_count,
+            util::xml_escape(&scan.services)
+        );
+    }
 
     for host in &report.hosts {
         if config.open_only && !has_open_candidate(&host.ports) {
@@ -524,17 +627,74 @@ fn render_xml(config: &Config, report: &ScanReport) -> String {
                     if let Some(info) = &service.info {
                         let _ = write!(out, r#" extrainfo="{}""#, util::xml_escape(info));
                     }
+                    if let Some(service_hostname) = &service.hostname {
+                        let _ =
+                            write!(out, r#" hostname="{}""#, util::xml_escape(service_hostname));
+                    }
                     if let Some(banner) = &service.banner {
                         let _ = write!(out, r#" banner="{}""#, util::xml_escape(banner));
                     }
-                    let _ = write!(out, "/>");
-                    if config.default_scripts
+                    if service.cpe.is_empty() {
+                        let _ = writeln!(out, "/>");
+                    } else {
+                        let _ = writeln!(out, ">");
+                        for cpe in &service.cpe {
+                            let _ = writeln!(out, "<cpe>{}</cpe>", util::xml_escape(cpe));
+                        }
+                        let _ = writeln!(out, "</service>");
+                    }
+                    if config.has_script("http-title")
                         && let Some(title) = &service.http_title
                     {
-                        let _ = write!(
+                        let _ = writeln!(
                             out,
                             r#"<script id="http-title" output="{}"/>"#,
                             util::xml_escape(&format!("{title}\n"))
+                        );
+                    }
+                    if config.has_script("http-headers")
+                        && let Some(text) = write_http_headers_xml(service)
+                    {
+                        let _ = writeln!(
+                            out,
+                            r#"<script id="http-headers" output="{}"/>"#,
+                            util::xml_escape(&text)
+                        );
+                    }
+                    if config.has_script("http-methods")
+                        && let Some(methods) = &service.http_methods
+                    {
+                        let _ = writeln!(
+                            out,
+                            r#"<script id="http-methods" output="{}"/>"#,
+                            util::xml_escape(&format!("{methods}\n"))
+                        );
+                    }
+                    if config.has_script("http-server-header")
+                        && let Some(server) = &service.http_server
+                    {
+                        let _ = writeln!(
+                            out,
+                            r#"<script id="http-server-header" output="{}"/>"#,
+                            util::xml_escape(&format!("{server}\n"))
+                        );
+                    }
+                    if config.has_script("http-security-headers")
+                        && let Some(text) = write_http_security_xml(service)
+                    {
+                        let _ = writeln!(
+                            out,
+                            r#"<script id="http-security-headers" output="{}"/>"#,
+                            util::xml_escape(&text)
+                        );
+                    }
+                    if config.has_script("banner")
+                        && let Some(banner) = &service.banner
+                    {
+                        let _ = writeln!(
+                            out,
+                            r#"<script id="banner" output="{}"/>"#,
+                            util::xml_escape(&format!("{banner}\n"))
                         );
                     }
                     if let Some(ssl) = &service.ssl {
@@ -647,13 +807,30 @@ fn render_grep(config: &Config, report: &ScanReport) -> String {
             host.ip,
             host.hostname.clone().unwrap_or_default()
         );
-        if let [ignored] = display.ignored.as_slice() {
-            let _ = write!(
-                out,
-                "\tIgnored State: {} ({})",
-                ignored.state.as_str(),
-                ignored.count
-            );
+        if !display.ignored.is_empty() {
+            let multi_protocol = report.scans.first().is_some_and(|first| {
+                report
+                    .scans
+                    .iter()
+                    .any(|scan| scan.protocol != first.protocol)
+            });
+            let parts: Vec<String> = display
+                .ignored
+                .iter()
+                .map(|entry| {
+                    if multi_protocol {
+                        format!(
+                            "{} {} ({})",
+                            entry.state.as_str(),
+                            entry.protocol.as_str(),
+                            entry.count
+                        )
+                    } else {
+                        format!("{} ({})", entry.state.as_str(), entry.count)
+                    }
+                })
+                .collect();
+            let _ = write!(out, "\tIgnored State: {}", parts.join(", "));
         }
         let _ = writeln!(out);
     }
@@ -702,6 +879,21 @@ mod tests {
         }
     }
 
+    fn port_with_protocol(
+        number: u16,
+        protocol: Protocol,
+        state: PortState,
+        reason: &str,
+    ) -> PortResult {
+        PortResult {
+            port: number,
+            protocol,
+            state,
+            reason: reason.to_string(),
+            service: None,
+        }
+    }
+
     #[test]
     fn nmap_style_ignored_filtered_ports() {
         let mut ports = Vec::new();
@@ -719,7 +911,7 @@ mod tests {
         assert_eq!(display.ignored_count, 990);
         assert_eq!(display.ignored.len(), 1);
         assert_eq!(
-            format_ignored_summary(&display.ignored, Protocol::Tcp),
+            format_ignored_summary(&display.ignored),
             "990 filtered tcp ports (no-response)"
         );
     }
@@ -753,8 +945,36 @@ mod tests {
             vec![80, 444]
         );
         assert_eq!(
-            format_ignored_summary(&display.ignored, Protocol::Tcp),
+            format_ignored_summary(&display.ignored),
             "1 closed tcp port (conn-refused), 1 filtered tcp port (no-response)"
+        );
+    }
+
+    #[test]
+    fn mixed_protocol_ignored_summary() {
+        let mut ports = Vec::new();
+        for number in 1..=30 {
+            ports.push(port(number, PortState::Closed, "conn-refused"));
+        }
+        for number in 1..=30 {
+            ports.push(port_with_protocol(
+                number,
+                Protocol::Udp,
+                PortState::Closed,
+                "port-unreachable",
+            ));
+        }
+        ports.push(port_with_protocol(
+            53,
+            Protocol::Udp,
+            PortState::Open,
+            "udp-response",
+        ));
+        let display = analyze_ports(&ports, false, 0);
+        assert_eq!(display.visible.len(), 1);
+        assert_eq!(
+            format_ignored_summary(&display.ignored),
+            "30 closed tcp ports (conn-refused), 30 closed udp ports (port-unreachable)"
         );
     }
 
@@ -769,7 +989,7 @@ mod tests {
         }
         let display = analyze_ports(&ports, false, 0);
         assert_eq!(
-            format_ignored_summary(&display.ignored, Protocol::Tcp),
+            format_ignored_summary(&display.ignored),
             "40 filtered tcp ports (no-response), 30 closed tcp ports (reset)"
         );
     }

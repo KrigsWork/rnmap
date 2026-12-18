@@ -5,6 +5,7 @@ mod model;
 mod net;
 mod output;
 mod ports;
+mod probes;
 mod scan;
 mod service;
 mod target;

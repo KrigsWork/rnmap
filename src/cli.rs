@@ -17,8 +17,16 @@ use std::path::PathBuf;
 )]
 pub struct Cli {
     /// Targets: IP, CIDR, IPv4 range, or hostname
-    #[arg(value_name = "TARGET", required = true)]
+    #[arg(value_name = "TARGET")]
     pub targets: Vec<String>,
+
+    /// Read targets from a file (whitespace separated, # comments allowed, '-' for stdin)
+    #[arg(long = "input-file", value_name = "FILE")]
+    pub input_file: Option<PathBuf>,
+
+    /// Read excluded targets from a file
+    #[arg(long = "excludefile", alias = "exclude-file", value_name = "FILE")]
+    pub exclude_file: Option<PathBuf>,
 
     /// TCP SYN scan (raw sockets, requires root or CAP_NET_RAW)
     #[arg(long)]
@@ -91,6 +99,19 @@ pub struct Cli {
     /// Randomize target order
     #[arg(long)]
     pub randomize_hosts: bool,
+
+    /// Run built-in safe scripts (comma separated: http-title, http-headers,
+    /// http-methods, http-server-header, http-security-headers, ssl-cert, banner)
+    #[arg(long = "script", value_name = "SCRIPTS")]
+    pub scripts: Vec<String>,
+
+    /// Service probe database to use for -sV (default: nmap-service-probes if installed)
+    #[arg(long, value_name = "FILE")]
+    pub servicedb: Option<PathBuf>,
+
+    /// Disable ARP host discovery on local networks
+    #[arg(long)]
+    pub disable_arp_ping: bool,
 
     /// Port specification, e.g. 22,80,443 or 1-1024 or T:22,U:53
     #[arg(long)]
@@ -259,6 +280,14 @@ pub fn normalize_args() -> Result<Vec<OsString>> {
                 out.push("--iface".into());
                 out.push(take_value(&args, &mut i, "-e")?);
             }
+            "-iL" => {
+                out.push("--input-file".into());
+                out.push(take_value(&args, &mut i, "-iL")?);
+            }
+            "-PR" => {
+                // ARP discovery is enabled automatically for local targets when
+                // raw sockets are available, which is what -PR requests.
+            }
             "-g" => {
                 out.push("--source-port".into());
                 out.push(take_value(&args, &mut i, "-g")?);
@@ -268,7 +297,7 @@ pub fn normalize_args() -> Result<Vec<OsString>> {
                 out.push(s[2..].into());
             }
             "-PE" => out.push("--icmp-ping".into()),
-            "-PS" | "-PA" | "-PU" | "-PR" | "-PP" | "-PM" => {
+            "-PS" | "-PA" | "-PU" | "-PP" | "-PM" => {
                 // Host discovery probe selection; defaults are fine for now.
             }
             "-f"
@@ -285,11 +314,9 @@ pub fn normalize_args() -> Result<Vec<OsString>> {
             | "--noninteractive" => {
                 // Accepted but not implemented; do not abort the scan.
             }
-            "--script"
-            | "--script-args"
+            "--script-args"
             | "--stylesheet"
             | "--datadir"
-            | "--servicedb"
             | "--versiondb"
             | "--dns-servers"
             | "--proxies"
@@ -337,8 +364,11 @@ pub fn normalize_args() -> Result<Vec<OsString>> {
                     } else {
                         out.push(raw.clone());
                     }
-                } else if s.starts_with("--script=") || s.starts_with("--script-args=") {
-                    eprintln!("[!] NSE scripts are not implemented yet");
+                } else if s.starts_with("--script-args=") {
+                    eprintln!("[!] --script-args: NSE script arguments are not implemented yet");
+                } else if let Some(rest) = s.strip_prefix("--servicedb=") {
+                    out.push("--servicedb".into());
+                    out.push(rest.into());
                 } else {
                     out.push(raw.clone());
                 }

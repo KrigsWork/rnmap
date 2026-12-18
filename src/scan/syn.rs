@@ -2,12 +2,14 @@ use crate::config::Config;
 use crate::model::{PortResult, PortState, Protocol};
 use crate::net::{self, ParsedPacket, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 type Key = (Ipv4Addr, u16, u16);
+type Timer = Reverse<(Instant, Key, u32)>;
 
 /// TCP scan variants implemented with raw packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,58 +65,84 @@ struct Pending {
     dport: u16,
     seq: u32,
     ack: u32,
-    sent: Instant,
+    deadline: Instant,
     retries: u32,
+    generation: u32,
 }
 
 struct RateLimiter {
-    rate: Option<f64>,
+    rate: f64,
     tokens: f64,
     last: Instant,
     min_interval: Option<Duration>,
-    last_send: Instant,
+    last_send: Option<Instant>,
 }
 
 impl RateLimiter {
     fn new(config: &Config) -> Self {
-        let rate = config.max_rate.or(config.min_rate).unwrap_or(10_000) as f64;
-        let min_interval = if config.scan_delay.is_zero() {
-            None
-        } else {
-            Some(config.scan_delay)
-        };
         Self {
-            rate: Some(rate.max(1.0)),
+            rate: config.scan_rate.max(1) as f64,
             tokens: 1.0,
             last: Instant::now(),
-            min_interval,
-            last_send: Instant::now() - Duration::from_secs(1),
+            min_interval: if config.scan_delay.is_zero() {
+                None
+            } else {
+                Some(config.scan_delay)
+            },
+            last_send: None,
         }
     }
 
-    fn try_acquire(&mut self) -> bool {
-        let now = Instant::now();
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        if elapsed > 0.0 {
+            let cap = self.rate.min(4096.0);
+            self.tokens = (self.tokens + elapsed * self.rate).min(cap);
+            self.last = now;
+        }
+    }
+
+    fn try_acquire(&mut self, now: Instant) -> bool {
         if let Some(interval) = self.min_interval
-            && now.duration_since(self.last_send) < interval
+            && let Some(last) = self.last_send
+            && now.saturating_duration_since(last) < interval
         {
             return false;
         }
-        if let Some(rate) = self.rate {
-            let elapsed = now.duration_since(self.last).as_secs_f64();
-            self.tokens = (self.tokens + elapsed * rate).min(rate.max(1.0));
-            self.last = now;
-            if self.tokens < 1.0 {
-                return false;
-            }
-            self.tokens -= 1.0;
+        self.refill(now);
+        if self.tokens < 1.0 {
+            return false;
         }
-        self.last_send = now;
+        self.tokens -= 1.0;
+        self.last_send = Some(now);
         true
+    }
+
+    fn wait_time(&mut self, now: Instant) -> Duration {
+        let mut wait = Duration::ZERO;
+        if let Some(interval) = self.min_interval
+            && let Some(last) = self.last_send
+        {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < interval {
+                wait = interval - elapsed;
+            }
+        }
+        self.refill(now);
+        if self.tokens < 1.0 {
+            let token_wait = Duration::from_secs_f64((1.0 - self.tokens) / self.rate);
+            if token_wait > wait {
+                wait = token_wait;
+            }
+        }
+        wait
     }
 }
 
-fn retransmit_timeout(retries: u32) -> Duration {
-    Duration::from_millis(600 * (retries as u64 + 1)).min(Duration::from_secs(3))
+fn retransmit_timeout(connect_timeout: Duration, retries: u32) -> Duration {
+    let base_ms = (connect_timeout.as_millis() as u64 * 3 / 5).max(50);
+    let ms = base_ms.saturating_mul(retries as u64 + 1).min(3000);
+    Duration::from_millis(ms)
 }
 
 fn push_result(
@@ -279,17 +307,22 @@ pub fn scan_hosts(
     }
 
     let mut pending: HashMap<Key, Pending> = HashMap::new();
+    let mut timers: BinaryHeap<Timer> = BinaryHeap::new();
     let mut results: HashMap<Ipv4Addr, Vec<PortResult>> = HashMap::new();
     let mut next_send = 0usize;
+    let mut next_generation: u32 = 0;
     let mut limiter = RateLimiter::new(config);
     let started = Instant::now();
     let overall_timeout = config
         .host_timeout
         .unwrap_or_else(|| Duration::from_secs(1800));
+    let connect_timeout = config.connect_timeout;
     let mut buf = vec![0u8; 65_536];
+    let mut send_backoff: Option<Instant> = None;
 
-    while next_send < probes.len() || !pending.is_empty() {
-        if started.elapsed() >= overall_timeout {
+    loop {
+        let now = Instant::now();
+        if now.saturating_duration_since(started) >= overall_timeout {
             let timeout_state = timeout_state(kind);
             for (_, probe) in pending.drain() {
                 push_result(
@@ -300,6 +333,7 @@ pub fn scan_hosts(
                     "timeout",
                 );
             }
+            timers.clear();
             for probe in &probes[next_send..] {
                 push_result(
                     &mut results,
@@ -312,45 +346,133 @@ pub fn scan_hosts(
             break;
         }
 
-        // Send as many probes as the rate limiter allows.
-        while next_send < probes.len() {
-            if !limiter.try_acquire() {
+        // Retire or retransmit probes whose deadline has passed. Stale heap
+        // entries (answered or superseded probes) are skipped by generation.
+        while let Some(&Reverse((deadline, key, generation))) = timers.peek() {
+            if deadline > now {
                 break;
             }
-            let probe = probes[next_send];
-            let packet = build_probe_packet(kind, &probe);
-
-            match net::send_raw(send_fd.0, &packet, probe.dst) {
-                Ok(_) => {
-                    pending.insert(
-                        (probe.dst, probe.dport, probe.sport),
-                        Pending {
-                            src: probe.src,
-                            dst: probe.dst,
-                            sport: probe.sport,
-                            dport: probe.dport,
-                            seq: probe.seq,
-                            ack: probe.ack,
-                            sent: Instant::now(),
-                            retries: 0,
-                        },
-                    );
-                    next_send += 1;
-                }
-                Err(err)
-                    if err.kind() == io::ErrorKind::WouldBlock
-                        || err.raw_os_error() == Some(libc::ENOBUFS) =>
-                {
-                    break;
-                }
-                Err(err) => {
-                    return Err(err).with_context(|| format!("sendto {} failed", probe.dst));
+            timers.pop();
+            let Some(probe) = pending.get_mut(&key) else {
+                continue;
+            };
+            if probe.generation != generation {
+                continue;
+            }
+            if probe.retries >= config.max_retries {
+                let probe = pending.remove(&key).expect("probe exists");
+                push_result(
+                    &mut results,
+                    probe.dst,
+                    probe.dport,
+                    timeout_state(kind),
+                    "no-response",
+                );
+            } else {
+                let packet = build_probe_packet(
+                    kind,
+                    &ProbeSpec {
+                        src: probe.src,
+                        dst: probe.dst,
+                        sport: probe.sport,
+                        dport: probe.dport,
+                        seq: probe.seq,
+                        ack: probe.ack,
+                    },
+                );
+                match net::send_raw(send_fd.0, &packet, probe.dst) {
+                    Ok(_) => {
+                        probe.retries += 1;
+                        probe.generation = next_generation;
+                        next_generation = next_generation.wrapping_add(1);
+                        probe.deadline = now + retransmit_timeout(connect_timeout, probe.retries);
+                        timers.push(Reverse((probe.deadline, key, probe.generation)));
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.raw_os_error() == Some(libc::ENOBUFS) =>
+                    {
+                        // Try again shortly without consuming a retry.
+                        send_backoff = Some(now + Duration::from_millis(2));
+                        probe.generation = next_generation;
+                        next_generation = next_generation.wrapping_add(1);
+                        probe.deadline = now + Duration::from_millis(2);
+                        timers.push(Reverse((probe.deadline, key, probe.generation)));
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("sendto {} failed", probe.dst));
+                    }
                 }
             }
         }
 
-        // Wait for replies or for the next pacing slot.
-        let timeout_ms: libc::c_int = if next_send < probes.len() { 2 } else { 20 };
+        // Send as many new probes as the rate limiter allows.
+        if next_send < probes.len() && !send_backoff.is_some_and(|t| now < t) {
+            while next_send < probes.len() {
+                let send_now = Instant::now();
+                if !limiter.try_acquire(send_now) {
+                    break;
+                }
+                let probe = probes[next_send];
+                let packet = build_probe_packet(kind, &probe);
+
+                match net::send_raw(send_fd.0, &packet, probe.dst) {
+                    Ok(_) => {
+                        let key = (probe.dst, probe.dport, probe.sport);
+                        let generation = next_generation;
+                        next_generation = next_generation.wrapping_add(1);
+                        let deadline = send_now + retransmit_timeout(connect_timeout, 0);
+                        pending.insert(
+                            key,
+                            Pending {
+                                src: probe.src,
+                                dst: probe.dst,
+                                sport: probe.sport,
+                                dport: probe.dport,
+                                seq: probe.seq,
+                                ack: probe.ack,
+                                deadline,
+                                retries: 0,
+                                generation,
+                            },
+                        );
+                        timers.push(Reverse((deadline, key, generation)));
+                        next_send += 1;
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.raw_os_error() == Some(libc::ENOBUFS) =>
+                    {
+                        send_backoff = Some(send_now + Duration::from_millis(2));
+                        break;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("sendto {} failed", probe.dst));
+                    }
+                }
+            }
+        }
+
+        // Compute how long we can sleep: next retransmit deadline, pacing
+        // slot, or send backoff, capped at 100 ms so receives stay responsive.
+        let mut wait = Duration::from_millis(100);
+        if let Some(&Reverse((deadline, _, _))) = timers.peek() {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+        if next_send < probes.len() {
+            if let Some(backoff) = send_backoff {
+                if backoff > now {
+                    wait = wait.min(backoff - now);
+                } else {
+                    send_backoff = None;
+                    wait = Duration::ZERO;
+                }
+            } else {
+                wait = wait.min(limiter.wait_time(now));
+            }
+        }
+        let timeout_ms = ((wait.as_micros()).div_ceil(1000)).min(100) as libc::c_int;
+
         let mut pollfd = libc::pollfd {
             fd: recv_fd.0,
             events: libc::POLLIN,
@@ -374,59 +496,8 @@ pub fn scan_hosts(
             }
         }
 
-        // Retransmit or time out probes whose RTT budget expired.
-        let now = Instant::now();
-        let mut retransmit = Vec::new();
-        let mut timed_out = Vec::new();
-        for (key, probe) in pending.iter() {
-            if now.duration_since(probe.sent) >= retransmit_timeout(probe.retries) {
-                if probe.retries >= config.max_retries {
-                    timed_out.push(*key);
-                } else {
-                    retransmit.push(*key);
-                }
-            }
-        }
-
-        let timeout_state = timeout_state(kind);
-        for key in timed_out {
-            if let Some(probe) = pending.remove(&key) {
-                push_result(
-                    &mut results,
-                    probe.dst,
-                    probe.dport,
-                    timeout_state,
-                    "no-response",
-                );
-            }
-        }
-
-        for key in retransmit {
-            if let Some(probe) = pending.get_mut(&key) {
-                let packet = build_probe_packet(
-                    kind,
-                    &ProbeSpec {
-                        src: probe.src,
-                        dst: probe.dst,
-                        sport: probe.sport,
-                        dport: probe.dport,
-                        seq: probe.seq,
-                        ack: probe.ack,
-                    },
-                );
-                match net::send_raw(send_fd.0, &packet, probe.dst) {
-                    Ok(_) => {
-                        probe.sent = now;
-                        probe.retries += 1;
-                    }
-                    Err(err)
-                        if err.kind() == io::ErrorKind::WouldBlock
-                            || err.raw_os_error() == Some(libc::ENOBUFS) => {}
-                    Err(err) => {
-                        return Err(err).with_context(|| format!("sendto {} failed", probe.dst));
-                    }
-                }
-            }
+        if next_send >= probes.len() && pending.is_empty() {
+            break;
         }
     }
 
